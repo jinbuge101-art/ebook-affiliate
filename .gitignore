@@ -1,0 +1,35 @@
+# 数据与密钥 —— 绝对不能进版本库
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+.env.*
+certs/
+*.pem
+*.key
+
+# 客户与出货数据
+md2ebook_ledger.csv
+promo_config.json
+output/
+md2ebook_output/
+_uploads/
+backups/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+_pylibs/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.bak
+*.bak_*
+新建文本文件.txt

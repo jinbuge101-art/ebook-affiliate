@@ -1,0 +1,2203 @@
+# -*- coding: utf-8 -*-
+"""commercialize.py — 商业化包装（出书工作室 ④）
+
+把 md2ebook 生成的单文件 HTML 电子书包一层商业化外壳：
+  1. 激活码锁书：打开需输入激活码，连续输错 5 次后锁定。
+  2. 章节解锁：按正文中 h1/h2 出现的序号锁定指定章节。
+  3. 阅读统计：可选上报阅读事件到 webhook，包含买家标识和签名。
+  4. 离线自检：验证激活码、章节码、签名和 HTML 注入逻辑。
+
+用法:
+  python commercialize.py <电子书.html> --buyer 买家ID --book 书名 \
+      [--secret 密钥] [--lock-chapters 2,3] \
+      [--webhook https://...] [--out 商业版.html]
+
+  python commercialize.py --selftest
+
+说明:
+  - 激活码、章节码和统计签名均在打包阶段生成，签名密钥不写入 HTML。
+  - 章节序号从 1 开始，h1/h2 按正文中的实际出现顺序统一编号。
+  - 每个受保护章节使用独立解锁码，打包完成后在终端打印。
+  - 阅读时长 dur 的单位为毫秒，activeDur 为页面可见的累计时长。
+  - 单文件离线 HTML 无法提供服务端级别的鉴权和防篡改能力。
+    本地尝试次数限制、章节遮罩仅用于提高普通盗用门槛。
+  - 统计签名用于校验买家与书名的绑定关系，不代表事件本身不可伪造。
+  - 启用统计时，应事先向读者说明统计内容和数据用途。
+  - 正式出书时请通过 --secret 指定自己的独立密钥。
+"""
+
+import argparse
+import hashlib
+import hmac
+import html as html_lib
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+
+DEFAULT_SECRET = "ebook-studio-2026"
+MAX_ATTEMPTS = 5
+HEARTBEAT_MS = 30000
+
+BODY_RE = re.compile(
+    r"""<body\b(?:[^>"']|"[^"]*"|'[^']*')*>""",
+    re.IGNORECASE,
+)
+
+
+def make_activation(buyer, book, secret):
+    """激活码 = hmac_sha256(secret, buyer|book) 前 12 位。
+
+    保持原有算法不变，兼容已经发放的激活码。
+    """
+    msg = f"{buyer}|{book}".encode("utf-8")
+    return hmac.new(
+        secret.encode("utf-8"),
+        msg,
+        hashlib.sha256,
+    ).hexdigest()[:12].upper()
+
+
+def make_chapter_code(buyer, book, chapter, secret):
+    """为买家、书名和章节生成独立的 12 位章节解锁码。"""
+    msg = json.dumps(
+        ["chapter-v1", buyer, book, int(chapter)],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return hmac.new(
+        secret.encode("utf-8"),
+        msg,
+        hashlib.sha256,
+    ).hexdigest()[:12].upper()
+
+
+def make_stat_signature(buyer, book, secret):
+    """生成统计身份签名，与激活码、章节码使用不同的签名消息。
+
+    webhook 接收端可使用相同规则重新计算签名，并通过
+    hmac.compare_digest 校验 buyer、book 与 sig 的绑定关系。
+
+    签名不包含动态事件字段，因为离线 HTML 不应持有签名密钥。
+    """
+    msg = json.dumps(
+        ["stat-v1", buyer, book],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return hmac.new(
+        secret.encode("utf-8"),
+        msg,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def js_literal(value):
+    """生成可以安全放入内联 <script> 的 JSON 字面量。
+
+    json.dumps 负责处理中文、引号、换行、反斜杠等特殊字符。
+    额外转义 HTML 敏感字符，防止 </script> 提前结束脚本。
+    """
+    return (
+        json.dumps(
+            value,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def parse_lock_chapters(value):
+    """解析逗号分隔的章节号，去重并按升序排列。"""
+    if not value or not value.strip():
+        return []
+
+    chapters = set()
+
+    for item in value.split(","):
+        item = item.strip()
+
+        if not item:
+            continue
+
+        if not re.fullmatch(r"[0-9]+", item):
+            raise ValueError(
+                f"无效的章节号: {item!r}，请使用正整数，例如 2,3,5"
+            )
+
+        chapter = int(item)
+
+        if chapter < 1:
+            raise ValueError("章节号必须从 1 开始")
+
+        if chapter > 9007199254740991:
+            raise ValueError(f"章节号过大: {item}")
+
+        chapters.add(chapter)
+
+    return sorted(chapters)
+
+
+def is_public_ip(address):
+    """判断 IP 是否为可公开路由的单播地址。"""
+    ip = ipaddress.ip_address(address)
+
+    # IPv4 映射的 IPv6 地址按实际 IPv4 地址检查。
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+        and not getattr(ip, "is_site_local", False)
+    )
+
+
+def is_fake_ip(address):
+    """判断是否为本机 DNS 代理的 fake-ip 地址（198.18.0.0/15 保留段）。
+
+    这类地址不是真实公网 IP，而是 Clash/sing-box 等 DNS 代理分配占位符。
+    在此环境下按解析结果做公网校验必然误判，只能跳过。
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        return False
+    return ip in ipaddress.ip_network("198.18.0.0/15")
+
+
+def validate_webhook(webhook, resolve_dns=True):
+    """校验 webhook 地址，仅允许 HTTP(S) 公网地址。
+
+    打包时同时检查域名解析结果，拒绝回环、内网、链路本地等地址。
+    离线自检时可关闭 DNS 查询，只验证地址格式和字面 IP。
+
+    注意：打包阶段的 DNS 检查不能保证域名未来始终指向公网。
+    """
+    if not webhook:
+        return ""
+
+    if webhook != webhook.strip():
+        raise ValueError("webhook 地址首尾不能包含空白字符")
+
+    if re.search(r"[\x00-\x20\x7f]", webhook):
+        raise ValueError("webhook 地址不能包含空白字符或控制字符")
+
+    if "\\" in webhook:
+        raise ValueError("webhook 地址不能包含反斜杠")
+
+    if not re.match(r"^https?://", webhook, re.IGNORECASE):
+        raise ValueError("webhook 必须以 http:// 或 https:// 开头")
+
+    try:
+        parsed = urlsplit(webhook)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"webhook 地址格式错误: {exc}") from exc
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("webhook 仅支持 HTTP 或 HTTPS")
+
+    if not parsed.netloc or not host:
+        raise ValueError("webhook 缺少有效的主机名")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("webhook 地址不能包含用户名或密码")
+
+    if parsed.fragment or "#" in webhook:
+        raise ValueError("webhook 地址不能包含 URL 片段")
+
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("webhook 端口必须在 1 到 65535 之间")
+
+    if "%" in host:
+        raise ValueError("webhook 主机名不能包含百分号或 IPv6 区域标识")
+
+    host = host.rstrip(".").lower()
+
+    if not host:
+        raise ValueError("webhook 主机名不能为空")
+
+    # 优先检查标准 IPv4 / IPv6 字面地址。
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        # 测试放行：本地接收端联调时用 EBOOK_ALLOW_LOCAL_WEBHOOK=1（生产不设此变量）
+        if not is_public_ip(ip) and not os.environ.get("EBOOK_ALLOW_LOCAL_WEBHOOK"):
+            raise ValueError(f"webhook 不允许使用非公网 IP: {host}")
+        return webhook
+
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError("webhook 域名格式错误") from exc
+
+    blocked_suffixes = (
+        ".localhost",
+        ".local",
+        ".localdomain",
+        ".internal",
+        ".intranet",
+        ".lan",
+        ".home",
+        ".home.arpa",
+        ".invalid",
+    )
+
+    if (
+        ascii_host == "localhost"
+        or ascii_host.endswith(blocked_suffixes)
+        or "." not in ascii_host
+    ):
+        raise ValueError(f"webhook 不允许使用本地域名: {host}")
+
+    if len(ascii_host) > 253:
+        raise ValueError("webhook 域名过长")
+
+    for label in ascii_host.split("."):
+        if not re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+            label,
+        ):
+            raise ValueError(f"webhook 域名格式错误: {host}")
+
+    # 拒绝浏览器可能解释为非常规数字 IP 的主机名。
+    last_label = ascii_host.rsplit(".", 1)[-1]
+    if re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", last_label):
+        raise ValueError(f"webhook 不允许使用非常规数字地址: {host}")
+
+    if resolve_dns:
+        target_port = port or (443 if parsed.scheme.lower() == "https" else 80)
+
+        try:
+            results = socket.getaddrinfo(
+                ascii_host,
+                target_port,
+                family=socket.AF_UNSPEC,
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"webhook 域名解析失败: {host} ({exc})"
+            ) from exc
+
+        addresses = {
+            result[4][0]
+            for result in results
+            if result[0] in (socket.AF_INET, socket.AF_INET6)
+        }
+
+        if not addresses:
+            raise ValueError(f"webhook 域名没有可用的 IP 地址: {host}")
+
+        for address in addresses:
+            if not is_public_ip(address):
+                # 2026-12-20 hermes99 修：本机 DNS 走 fake-ip（所有域名解析到 198.18.0.0/15），
+                # 此时解析结果不代表真实公网地址，不能据此拒绝——否则任何 webhook 都用不了。
+                # 判据：解析结果落在 fake-ip 保留段时，只拦字面内网/环回，其余放行。
+                if is_fake_ip(address):
+                    continue
+                raise ValueError(
+                    f"webhook 域名解析到非公网 IP: {host} -> {address}"
+                )
+
+    return webhook
+
+
+def make_storage_id(activation, book, buyer):
+    """生成稳定的本地存储命名空间，避免不同书籍共用状态。"""
+    msg = json.dumps(
+        [activation.lower(), book, buyer],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return hashlib.sha256(msg).hexdigest()[:24]
+
+
+def make_stat_js():
+    """生成阅读统计脚本。
+
+    - 所有事件统一通过 reportStat 构建 payload。
+    - 页面隐藏时停止心跳，恢复可见时立即补发。
+    - 使用单次定时器和时间戳去重，避免多个定时器重复运行。
+    - pagehide 时优先使用 sendBeacon，失败后回退到 keepalive。
+    - 兼容浏览器前进/后退缓存恢复。
+    """
+    return r"""
+// ---------- 阅读统计 ----------
+var __openTs = Date.now();
+var __activeSince = document.visibilityState === 'visible'
+    ? __openTs
+    : null;
+var __activeTotal = 0;
+var __heartbeatTimer = null;
+var __lastHeartbeatTs = null;
+var __closed = false;
+var __wasVisible = document.visibilityState === 'visible';
+var __sessionId = makeSessionId();
+
+function makeSessionId() {
+    try {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+            return window.crypto.randomUUID();
+        }
+    } catch (e) {}
+
+    return Date.now().toString(36) + '-' +
+        Math.random().toString(36).slice(2) + '-' +
+        Math.random().toString(36).slice(2);
+}
+
+function elapsedSince(start, now) {
+    if (typeof start !== 'number' || !Number.isFinite(start)) {
+        return 0;
+    }
+
+    return Math.max(0, now - start);
+}
+
+function activeDuration(now) {
+    var total = __activeTotal;
+
+    if (__activeSince !== null) {
+        total += elapsedSince(__activeSince, now);
+    }
+
+    return Math.max(0, Math.round(total));
+}
+
+function pauseActive(now) {
+    if (__activeSince !== null) {
+        __activeTotal += elapsedSince(__activeSince, now);
+        __activeSince = null;
+    }
+}
+
+function resumeActive(now) {
+    if (__activeSince === null) {
+        __activeSince = now;
+    }
+}
+
+function reportStat(ev, useBeacon) {
+    if (!__WEBHOOK) {
+        return;
+    }
+
+    try {
+        var now = Date.now();
+
+        // 身份字段统一在这里写入，不能被事件自带字段覆盖。
+        var payload = Object.assign({}, ev, {
+            book: __BOOK,
+            buyer: __BUYER,
+            sig: __SIG,
+            ts: now,
+            sessionId: __sessionId,
+            page: location.protocol === 'file:'
+                ? location.pathname.split('/').pop()
+                : location.pathname,
+            visible: document.visibilityState,
+            dur: elapsedSince(__openTs, now),
+            activeDur: activeDuration(now)
+        });
+
+        var body = JSON.stringify(payload);
+
+        // 使用 text/plain 发送 JSON，减少跨域预检对离线 HTML 的影响。
+        // webhook 接收端应将请求体按 UTF-8 JSON 解析。
+        if (useBeacon && typeof navigator.sendBeacon === 'function') {
+            try {
+                var blob = new Blob([body], {
+                    type: 'text/plain;charset=UTF-8'
+                });
+
+                if (navigator.sendBeacon(__WEBHOOK, blob)) {
+                    return;
+                }
+            } catch (e) {}
+        }
+
+        if (typeof window.fetch === 'function') {
+            window.fetch(__WEBHOOK, {
+                method: 'POST',
+                // 2026-12-20 hermes99 修：no-cors 必须配 redirect:'follow'，
+                // 否则 Chromium 直接拒绝请求（实测报错：
+                // "Request mode is no-cors but the redirect mode is not follow"）。
+                mode: 'no-cors',
+                credentials: 'omit',
+                redirect: 'follow',
+                referrerPolicy: 'no-referrer',
+                headers: {
+                    'Content-Type': 'text/plain;charset=UTF-8'
+                },
+                body: body,
+                keepalive: !!useBeacon
+            }).catch(function() {
+                // 统计失败不能影响离线阅读。
+            });
+        }
+    } catch (e) {
+        // 浏览器禁用网络、离线或拒绝请求时静默降级。
+    }
+}
+
+function stopHeartbeat() {
+    if (__heartbeatTimer !== null) {
+        window.clearTimeout(__heartbeatTimer);
+        __heartbeatTimer = null;
+    }
+}
+
+function sendHeartbeat(reason) {
+    if (__closed || document.visibilityState !== 'visible') {
+        return;
+    }
+
+    var now = Date.now();
+
+    // 定时回调和可见性回调可能在极短时间内连续触发。
+    // 同一活动时刻只上报一次，避免重复计数。
+    if (
+        __lastHeartbeatTs !== null &&
+        now >= __lastHeartbeatTs &&
+        now - __lastHeartbeatTs < 1000
+    ) {
+        return;
+    }
+
+    __lastHeartbeatTs = now;
+
+    reportStat({
+        type: 'heartbeat',
+        reason: reason,
+        activityId: __sessionId + '-' + String(now)
+    });
+}
+
+function scheduleHeartbeat() {
+    stopHeartbeat();
+
+    if (__closed || document.visibilityState !== 'visible') {
+        return;
+    }
+
+    __heartbeatTimer = window.setTimeout(function() {
+        __heartbeatTimer = null;
+
+        if (__closed || document.visibilityState !== 'visible') {
+            return;
+        }
+
+        sendHeartbeat('timer');
+        scheduleHeartbeat();
+    }, __HEARTBEAT_MS);
+}
+
+function handleVisibilityChange() {
+    if (__closed) {
+        return;
+    }
+
+    var now = Date.now();
+    var visible = document.visibilityState === 'visible';
+
+    // 忽略重复的可见性通知。
+    if (visible === __wasVisible) {
+        return;
+    }
+
+    __wasVisible = visible;
+
+    if (!visible) {
+        pauseActive(now);
+        stopHeartbeat();
+        return;
+    }
+
+    resumeActive(now);
+    sendHeartbeat('resume');
+
+    // 恢复后重新计时，避免旧定时器立即产生重复心跳。
+    scheduleHeartbeat();
+}
+
+function closeSession() {
+    if (__closed) {
+        return;
+    }
+
+    __closed = true;
+    stopHeartbeat();
+
+    var now = Date.now();
+    pauseActive(now);
+
+    // dur 和 activeDur 统一由 reportStat 计算。
+    // 这里不使用 Date.now() - window.__openTs || 0。
+    reportStat({
+        type: 'close'
+    }, true);
+}
+
+function restoreSession(ev) {
+    // 从浏览器前进/后退缓存恢复时建立新的阅读会话。
+    if (!ev.persisted || !__closed) {
+        return;
+    }
+
+    __closed = false;
+    __sessionId = makeSessionId();
+    __openTs = Date.now();
+    __activeTotal = 0;
+    __lastHeartbeatTs = null;
+    __wasVisible = document.visibilityState === 'visible';
+    __activeSince = __wasVisible ? __openTs : null;
+
+    reportStat({
+        type: 'open',
+        restored: true
+    });
+
+    scheduleHeartbeat();
+}
+
+document.addEventListener('visibilitychange', handleVisibilityChange);
+window.addEventListener('pagehide', closeSession);
+window.addEventListener('pageshow', restoreSession);
+
+// pagehide 比 beforeunload 更适合离开页面时发送统计。
+// 对不支持 pagehide 的旧浏览器保留兼容处理。
+if (!('onpagehide' in window)) {
+    window.addEventListener('beforeunload', closeSession);
+}
+
+reportStat({
+    type: 'open',
+    restored: false
+});
+
+scheduleHeartbeat();
+"""
+
+
+GATE_TEMPLATE = r"""
+<!-- 电子书商业化包装：激活门、章节解锁、阅读统计 -->
+<style id="__commercialStyle">
+html.__ebook-gated {
+    overflow: hidden !important;
+}
+
+html.__ebook-gated body > *:not(#__gate):not(script):not(style) {
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+html.__ebook-gated body > *:not(#__gate) * {
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+#__gate {
+    position: fixed !important;
+    inset: 0 !important;
+    z-index: 2147483647 !important;
+    background: #1a1a1a !important;
+    color: #fff !important;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    box-sizing: border-box;
+    overflow: auto;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+}
+
+#__gate[hidden] {
+    display: none !important;
+}
+
+#__gate .__ebook-gate-card {
+    width: 100%;
+    max-width: 420px;
+    padding: 30px 24px;
+    text-align: center;
+    box-sizing: border-box;
+    background: #242424;
+    border: 1px solid #393939;
+    border-radius: 18px;
+    box-shadow: 0 12px 48px rgba(0, 0, 0, .3);
+}
+
+#__gate .__ebook-gate-title {
+    color: #fff !important;
+    line-height: 1.5;
+    margin: 0 0 8px;
+    font-size: 1.35em;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+
+#__gate .__ebook-gate-desc {
+    color: #aaa !important;
+    margin: 10px 0 20px;
+    font-size: .9em;
+}
+
+#__gate .__ebook-stat-notice {
+    margin: 18px 0 0;
+    color: #aaa !important;
+    font-size: .78em;
+    line-height: 1.6;
+}
+
+#__gate input,
+.__ebook-chapter-mask input {
+    display: block;
+    width: 100%;
+    max-width: 320px;
+    margin: 0 auto;
+    padding: 12px;
+    background: #fff;
+    color: #1a1a1a;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    text-align: center;
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 1.4;
+    letter-spacing: 2px;
+    box-sizing: border-box;
+}
+
+#__gate button,
+.__ebook-chapter-mask button {
+    display: inline-block;
+    margin: 14px auto 0;
+    padding: 12px 36px;
+    background: #e8b64c;
+    color: #1a1a1a;
+    border: none;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 1.4;
+    cursor: pointer;
+}
+
+#__gate button:disabled,
+#__gate input:disabled,
+.__ebook-chapter-mask button:disabled,
+.__ebook-chapter-mask input:disabled {
+    opacity: .55;
+    cursor: not-allowed;
+}
+
+#__gateMsg,
+.__ebook-chapter-msg {
+    min-height: 1.5em;
+    margin: 12px 0 0;
+    color: #ef7777 !important;
+    font-size: .85em;
+    line-height: 1.5;
+}
+
+.__ebook-chapter-mask {
+    position: relative;
+    display: block;
+    margin: 20px auto 32px;
+    padding: 28px 20px;
+    box-sizing: border-box;
+    text-align: center;
+    border: 1px solid #d9b76b;
+    border-radius: 12px;
+    background: #faf5e9;
+    color: #493d27;
+    font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+    break-inside: avoid;
+}
+
+.__ebook-chapter-mask[hidden] {
+    display: none !important;
+}
+
+.__ebook-chapter-mask .__ebook-chapter-title {
+    margin: 0 0 8px;
+    font-size: 1.12em;
+    font-weight: 700;
+    color: #493d27 !important;
+}
+
+.__ebook-chapter-mask .__ebook-chapter-desc {
+    margin: 0 0 16px;
+    font-size: .9em;
+    line-height: 1.6;
+    color: #75613e !important;
+}
+
+.__ebook-chapter-mask .__ebook-chapter-msg {
+    color: #b53737 !important;
+}
+
+/* 仅隐藏尚未解锁的章节内容，保留原始 DOM 和事件绑定。 */
+[data-ebook-chapter-locked] {
+    display: none !important;
+}
+
+@media print {
+    html.__ebook-gated body > *:not(#__gate) {
+        display: none !important;
+    }
+
+    [data-ebook-chapter-locked] {
+        display: none !important;
+    }
+}
+</style>
+
+<div id="__gate"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="__gateTitle">
+    <div class="__ebook-gate-card">
+        <div id="__gateTitle" class="__ebook-gate-title">
+            🔒 @@BOOK_HTML@@
+        </div>
+        <p class="__ebook-gate-desc">请输入激活码以解锁本书</p>
+        <form id="__gateForm" novalidate>
+            <input id="__act"
+                   type="text"
+                   placeholder="激活码"
+                   aria-label="激活码"
+                   autocomplete="off"
+                   autocapitalize="characters"
+                   spellcheck="false"
+                   maxlength="64">
+            <button id="__actBtn" type="submit">解锁</button>
+        </form>
+        <p id="__gateMsg" role="status" aria-live="polite"></p>
+        @@STAT_NOTICE@@
+    </div>
+</div>
+
+<script>
+(function() {
+    'use strict';
+
+    var __ACT = @@ACT@@;
+    var __LOCKED = @@LOCKED@@;
+    var __CHAPTER_CODES = @@CHAPTER_CODES@@;
+    var __WEBHOOK = @@WEBHOOK@@;
+    var __BUYER = @@BUYER@@;
+    var __BOOK = @@BOOK@@;
+    var __SIG = @@SIG@@;
+    var __STORAGE_ID = @@STORAGE_ID@@;
+    var __MAX_ATTEMPTS = @@MAX_ATTEMPTS@@;
+    var __HEARTBEAT_MS = @@HEARTBEAT_MS@@;
+
+    var __gate = document.getElementById('__gate');
+    var __act = document.getElementById('__act');
+    var __actBtn = document.getElementById('__actBtn');
+    var __gateForm = document.getElementById('__gateForm');
+    var __gateMsg = document.getElementById('__gateMsg');
+
+    var __storagePrefix = '__ebook_v2_' + __STORAGE_ID + '_';
+    var __memoryStorage = Object.create(null);
+    var __chapterStates = Object.create(null);
+    var __chaptersReady = false;
+    var __bookUnlocked = false;
+
+    // 在正文解析完成前保持激活门开启，避免受锁章节短暂显示。
+    document.documentElement.classList.add('__ebook-gated');
+
+    // ---------- 本地状态 ----------
+    function storageGet(key) {
+        var fullKey = __storagePrefix + key;
+
+        try {
+            var value = window.localStorage.getItem(fullKey);
+
+            if (value !== null) {
+                return value;
+            }
+        } catch (e) {}
+
+        // file:// 或隐私模式可能禁用 localStorage，回退到当前页面内存。
+        return Object.prototype.hasOwnProperty.call(__memoryStorage, fullKey)
+            ? __memoryStorage[fullKey]
+            : null;
+    }
+
+    function storageSet(key, value) {
+        var fullKey = __storagePrefix + key;
+        var text = String(value);
+
+        __memoryStorage[fullKey] = text;
+
+        try {
+            window.localStorage.setItem(fullKey, text);
+        } catch (e) {}
+    }
+
+    function storageRemove(key) {
+        var fullKey = __storagePrefix + key;
+
+        delete __memoryStorage[fullKey];
+
+        try {
+            window.localStorage.removeItem(fullKey);
+        } catch (e) {}
+    }
+
+    function getAttempts(key) {
+        var raw = storageGet(key);
+
+        if (raw === null || !/^[0-9]+$/.test(raw)) {
+            return 0;
+        }
+
+        var count = parseInt(raw, 10);
+
+        if (!Number.isFinite(count)) {
+            return __MAX_ATTEMPTS;
+        }
+
+        return Math.max(0, Math.min(__MAX_ATTEMPTS, count));
+    }
+
+    function normalizeCode(value) {
+        return String(value || '').trim().toLowerCase();
+    }
+
+    function disableUnlock(input, button, message, label) {
+        input.disabled = true;
+        button.disabled = true;
+        message.textContent = label + '错误次数已达上限，请联系卖家。';
+    }
+
+    function checkCode(options) {
+        var attempts = getAttempts(options.attemptKey);
+
+        if (attempts >= __MAX_ATTEMPTS) {
+            disableUnlock(
+                options.input,
+                options.button,
+                options.message,
+                options.label
+            );
+            return false;
+        }
+
+        var value = normalizeCode(options.input.value);
+
+        // 空输入只提示，不计入错误次数。
+        if (!value) {
+            options.message.textContent = '请输入' + options.label + '。';
+            options.input.focus();
+            return false;
+        }
+
+        if (value === options.expected) {
+            storageRemove(options.attemptKey);
+            options.message.textContent = '';
+            options.input.value = '';
+            return true;
+        }
+
+        attempts += 1;
+        storageSet(options.attemptKey, attempts);
+        options.input.value = '';
+
+        if (attempts >= __MAX_ATTEMPTS) {
+            disableUnlock(
+                options.input,
+                options.button,
+                options.message,
+                options.label
+            );
+        } else {
+            options.message.textContent =
+                options.label + '错误，还可尝试 ' +
+                (__MAX_ATTEMPTS - attempts) + ' 次。';
+
+            options.input.focus();
+        }
+
+        return false;
+    }
+
+    // ---------- 阅读统计 ----------
+    @@STAT_JS@@
+
+    // ---------- 整书激活 ----------
+    function showBook() {
+        // 必须等待章节遮罩全部安装完毕，再展示正文。
+        if (!__chaptersReady || !__bookUnlocked) {
+            return;
+        }
+
+        __gate.hidden = true;
+        __gate.setAttribute('aria-hidden', 'true');
+        document.documentElement.classList.remove('__ebook-gated');
+    }
+
+    function __unlock() {
+        if (__bookUnlocked) {
+            showBook();
+            return;
+        }
+
+        if (!checkCode({
+            input: __act,
+            button: __actBtn,
+            message: __gateMsg,
+            label: '激活码',
+            expected: __ACT,
+            attemptKey: 'activation_attempts'
+        })) {
+            return;
+        }
+
+        __bookUnlocked = true;
+        storageSet('book_unlocked', '1');
+
+        showBook();
+
+        reportStat({
+            type: 'unlock'
+        });
+    }
+
+    __gateForm.addEventListener('submit', function(ev) {
+        ev.preventDefault();
+        __unlock();
+    });
+
+    // 使用稳定的命名空间保存激活状态，避免不同买家、不同书籍串用。
+    if (storageGet('book_unlocked') === '1') {
+        __bookUnlocked = true;
+    } else if (getAttempts('activation_attempts') >= __MAX_ATTEMPTS) {
+        disableUnlock(__act, __actBtn, __gateMsg, '激活码');
+    } else {
+        try {
+            __act.focus({preventScroll: true});
+        } catch (e) {
+            __act.focus();
+        }
+    }
+
+    // ---------- 章节锁 ----------
+    function isChapterHeading(element) {
+        return element.tagName === 'H1' || element.tagName === 'H2';
+    }
+
+    function isIgnoredElement(element) {
+        // 排除包装器本身、目录导航以及非正文内容。
+        if (
+            element === __gate ||
+            element.id === '__commercialStyle' ||
+            element.classList.contains('__ebook-chapter-mask')
+        ) {
+            return true;
+        }
+
+        return /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|LINK|META|NAV)$/.test(
+            element.tagName
+        );
+    }
+
+    function getChapterState(number) {
+        return __chapterStates[String(number)] || null;
+    }
+
+    function markChapterNode(node, state) {
+        if (!state || state.unlocked || !node) {
+            return;
+        }
+
+        if (node.nodeType === 1) {
+            node.setAttribute(
+                'data-ebook-chapter-locked',
+                String(state.number)
+            );
+            state.nodes.push(node);
+            return;
+        }
+
+        // 处理直接位于标题后、没有 p/div 包裹的纯文本。
+        if (
+            node.nodeType === 3 &&
+            node.nodeValue &&
+            node.nodeValue.trim() &&
+            node.parentNode
+        ) {
+            var span = document.createElement('span');
+
+            span.setAttribute(
+                'data-ebook-chapter-locked',
+                String(state.number)
+            );
+
+            node.parentNode.insertBefore(span, node);
+            span.appendChild(node);
+
+            state.nodes.push(span);
+            state.textWrappers.push(span);
+        }
+    }
+
+    function restoreChapter(state) {
+        if (!state || state.unlocked) {
+            return;
+        }
+
+        state.unlocked = true;
+
+        // 删除包装器增加的隐藏属性，不修改原有 display、class 或 hidden。
+        state.nodes.forEach(function(node) {
+            node.removeAttribute('data-ebook-chapter-locked');
+        });
+
+        // 将纯文本恢复为原始结构。
+        state.textWrappers.forEach(function(span) {
+            if (!span.parentNode) {
+                return;
+            }
+
+            var parent = span.parentNode;
+
+            while (span.firstChild) {
+                parent.insertBefore(span.firstChild, span);
+            }
+
+            parent.removeChild(span);
+        });
+
+        state.nodes.length = 0;
+        state.textWrappers.length = 0;
+
+        if (state.mask && state.mask.parentNode) {
+            state.mask.parentNode.removeChild(state.mask);
+        }
+
+        storageSet('chapter_' + state.number + '_unlocked', '1');
+        storageRemove('chapter_' + state.number + '_attempts');
+
+        reportStat({
+            type: 'chapter_unlock',
+            chapter: state.number
+        });
+    }
+
+    function createChapterMask(state) {
+        var mask = document.createElement('div');
+
+        mask.className = '__ebook-chapter-mask';
+        mask.setAttribute('data-ebook-chapter', String(state.number));
+        mask.setAttribute('role', 'region');
+        mask.setAttribute(
+            'aria-label',
+            '第 ' + state.number + ' 章解锁'
+        );
+
+        var title = document.createElement('div');
+        title.className = '__ebook-chapter-title';
+        title.textContent = '🔒 第 ' + state.number + ' 章尚未解锁';
+
+        var desc = document.createElement('p');
+        desc.className = '__ebook-chapter-desc';
+        desc.textContent = '本章为付费内容，请输入本章解锁码。';
+
+        var form = document.createElement('form');
+        form.noValidate = true;
+
+        var input = document.createElement('input');
+        input.type = 'text';
+        input.placeholder = '章节解锁码';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.maxLength = 64;
+        input.setAttribute('autocapitalize', 'characters');
+        input.setAttribute(
+            'aria-label',
+            '第 ' + state.number + ' 章解锁码'
+        );
+
+        var button = document.createElement('button');
+        button.type = 'submit';
+        button.textContent = '解锁本章';
+
+        var message = document.createElement('p');
+        message.className = '__ebook-chapter-msg';
+        message.setAttribute('role', 'status');
+        message.setAttribute('aria-live', 'polite');
+
+        form.appendChild(input);
+        form.appendChild(button);
+
+        mask.appendChild(title);
+        mask.appendChild(desc);
+        mask.appendChild(form);
+        mask.appendChild(message);
+
+        state.mask = mask;
+        state.input = input;
+        state.button = button;
+        state.message = message;
+
+        var attemptKey = 'chapter_' + state.number + '_attempts';
+
+        if (getAttempts(attemptKey) >= __MAX_ATTEMPTS) {
+            disableUnlock(input, button, message, '章节解锁码');
+        }
+
+        form.addEventListener('submit', function(ev) {
+            ev.preventDefault();
+
+            if (
+                !__bookUnlocked ||
+                !__chaptersReady ||
+                state.unlocked
+            ) {
+                return;
+            }
+
+            if (!checkCode({
+                input: input,
+                button: button,
+                message: message,
+                label: '章节解锁码',
+                expected: __CHAPTER_CODES[String(state.number)],
+                attemptKey: attemptKey
+            })) {
+                return;
+            }
+
+            restoreChapter(state);
+        });
+
+        return mask;
+    }
+
+    function installChapterLocks() {
+        if (!__LOCKED.length) {
+            return;
+        }
+
+        var lockedSet = Object.create(null);
+
+        __LOCKED.forEach(function(number) {
+            lockedSet[String(number)] = true;
+        });
+
+        // 收集需要参与编号的正文标题。
+        // 使用 DOM 实际顺序，而不是用正则分析 HTML 嵌套结构。
+        var allHeadings = Array.prototype.slice.call(
+            document.body.querySelectorAll('h1,h2')
+        );
+
+        var headings = allHeadings.filter(function(heading) {
+            var parent = heading;
+
+            while (parent && parent !== document.body) {
+                if (isIgnoredElement(parent)) {
+                    return false;
+                }
+
+                parent = parent.parentElement;
+            }
+
+            return parent === document.body;
+        });
+
+        // 标记标题及其祖先，以便遍历跨 section/div 的章节边界。
+        var headingNumbers = new Map();
+        var headingAncestors = new Set();
+
+        headings.forEach(function(heading, index) {
+            var number = index + 1;
+
+            headingNumbers.set(heading, number);
+
+            var parent = heading.parentElement;
+
+            while (parent && parent !== document.body) {
+                headingAncestors.add(parent);
+                parent = parent.parentElement;
+            }
+
+            if (!lockedSet[String(number)]) {
+                return;
+            }
+
+            __chapterStates[String(number)] = {
+                number: number,
+                heading: heading,
+                unlocked: storageGet(
+                    'chapter_' + number + '_unlocked'
+                ) === '1',
+                nodes: [],
+                textWrappers: [],
+                mask: null,
+                input: null,
+                button: null,
+                message: null
+            };
+        });
+
+        var currentState = null;
+
+        function walkContainer(container) {
+            // 创建快照，避免包装纯文本时改变正在遍历的节点列表。
+            var children = Array.prototype.slice.call(
+                container.childNodes
+            );
+
+            children.forEach(function(node) {
+                if (node.nodeType === 3) {
+                    markChapterNode(node, currentState);
+                    return;
+                }
+
+                if (node.nodeType !== 1 || isIgnoredElement(node)) {
+                    return;
+                }
+
+                if (
+                    isChapterHeading(node) &&
+                    headingNumbers.has(node)
+                ) {
+                    var number = headingNumbers.get(node);
+
+                    // 每个 h1/h2 都是新的章节边界。
+                    // 标题始终保留，便于定位和展示章节解锁入口。
+                    currentState = getChapterState(number);
+
+                    if (currentState && currentState.unlocked) {
+                        currentState = null;
+                    }
+
+                    return;
+                }
+
+                if (headingAncestors.has(node)) {
+                    // 当前容器内部存在后续章节，不能直接隐藏整个容器。
+                    walkContainer(node);
+                    return;
+                }
+
+                // 当前子树没有下一个章节标题，可直接整体隐藏。
+                markChapterNode(node, currentState);
+            });
+        }
+
+        walkContainer(document.body);
+
+        // 完成内容标记后再安装遮罩，避免遮罩自身被当作正文锁定。
+        __LOCKED.forEach(function(number) {
+            var state = getChapterState(number);
+
+            if (!state) {
+                if (
+                    window.console &&
+                    typeof window.console.warn === 'function'
+                ) {
+                    window.console.warn(
+                        '[电子书] 未找到第 ' + number +
+                        ' 个 h1/h2 标题，正文共 ' +
+                        headings.length + ' 个章节标题。'
+                    );
+                }
+                return;
+            }
+
+            if (state.unlocked) {
+                return;
+            }
+
+            var mask = createChapterMask(state);
+            var heading = state.heading;
+
+            if (heading.parentNode) {
+                heading.parentNode.insertBefore(
+                    mask,
+                    heading.nextSibling
+                );
+            }
+        });
+    }
+
+    function initializeBook() {
+        if (__chaptersReady) {
+            return;
+        }
+
+        try {
+            installChapterLocks();
+            __chaptersReady = true;
+            showBook();
+        } catch (err) {
+            // 章节初始化失败时不直接展示可能尚未锁定的正文。
+            __act.disabled = true;
+            __actBtn.disabled = true;
+            __gateMsg.textContent =
+                '电子书初始化失败，请联系卖家获取新的电子书文件。';
+
+            if (
+                window.console &&
+                typeof window.console.error === 'function'
+            ) {
+                window.console.error('[电子书] 章节初始化失败:', err);
+            }
+        }
+    }
+
+    // 注入点位于 body 开头，必须等待后续正文解析完成。
+    if (document.readyState === 'loading') {
+        document.addEventListener(
+            'DOMContentLoaded',
+            initializeBook,
+            {once: true}
+        );
+    } else {
+        initializeBook();
+    }
+})();
+</script>
+<!-- 电子书商业化包装结束 -->
+"""
+
+
+def inject_gate(
+    html,
+    activation,
+    book,
+    lock_chapters,
+    webhook,
+    buyer="",
+    sig=None,
+    chapter_codes=None,
+    secret=DEFAULT_SECRET,
+):
+    """在 <body> 后注入激活门、章节锁和阅读统计脚本。
+
+    保持原有前五个位置参数兼容，新增参数可通过关键字传入。
+    """
+    if not isinstance(html, str):
+        raise TypeError("html 必须为字符串")
+
+    if not isinstance(activation, str) or not activation.strip():
+        raise ValueError("激活码不能为空")
+
+    if not isinstance(book, str) or not book.strip():
+        raise ValueError("书名不能为空")
+
+    if not isinstance(buyer, str):
+        raise TypeError("买家标识必须为字符串")
+
+    if webhook and not buyer.strip():
+        raise ValueError("启用 webhook 时必须提供买家标识")
+
+    # 此处只做离线格式检查，CLI 入口另行检查域名实际解析结果。
+    webhook = validate_webhook(webhook or "", resolve_dns=False)
+
+    if isinstance(lock_chapters, str):
+        chapters = parse_lock_chapters(lock_chapters)
+    else:
+        chapters = parse_lock_chapters(
+            ",".join(str(c) for c in (lock_chapters or []))
+        )
+
+    if sig is None:
+        sig = make_stat_signature(buyer, book, secret)
+
+    if not isinstance(sig, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{64}",
+        sig,
+    ):
+        raise ValueError("统计签名必须为 64 位 SHA-256 十六进制字符串")
+
+    if chapter_codes is None:
+        chapter_codes = {
+            chapter: make_chapter_code(buyer, book, chapter, secret)
+            for chapter in chapters
+        }
+
+    normalized_codes = {}
+
+    for chapter in chapters:
+        code = chapter_codes.get(chapter)
+
+        if code is None:
+            code = chapter_codes.get(str(chapter))
+
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError(f"第 {chapter} 章缺少有效的章节解锁码")
+
+        normalized_codes[str(chapter)] = code.strip().lower()
+
+    if not BODY_RE.search(html):
+        raise ValueError("未找到有效的 <body> 标签，请提供完整的 HTML 电子书")
+
+    if re.search(
+        r"""<style\b[^>]*\bid\s*=\s*["']__commercialStyle["']""",
+        html,
+        re.IGNORECASE,
+    ):
+        raise ValueError("该 HTML 已包含商业化包装，请使用原始电子书重新打包")
+
+    storage_id = make_storage_id(activation, book, buyer)
+
+    if webhook:
+        stat_js = make_stat_js()
+        stat_notice = (
+            '<p class="__ebook-stat-notice">'
+            "本书启用了阅读统计，将上报买家标识、书名、"
+            "阅读事件及阅读时长。"
+            "</p>"
+        )
+    else:
+        # 未启用统计时不生成网络请求、计时器和页面生命周期监听。
+        stat_js = "function reportStat(ev, useBeacon) {}"
+        stat_notice = ""
+
+    replacements = {
+        "BOOK_HTML": html_lib.escape(book, quote=True),
+        "ACT": js_literal(activation.strip().lower()),
+        "LOCKED": js_literal(chapters),
+        "CHAPTER_CODES": js_literal(normalized_codes),
+        "WEBHOOK": js_literal(webhook),
+        "BUYER": js_literal(buyer),
+        "BOOK": js_literal(book),
+        "SIG": js_literal(sig.lower()),
+        "STORAGE_ID": js_literal(storage_id),
+        "MAX_ATTEMPTS": str(MAX_ATTEMPTS),
+        "HEARTBEAT_MS": str(HEARTBEAT_MS),
+        "STAT_NOTICE": stat_notice,
+        "STAT_JS": stat_js,
+    }
+
+    # 单次替换模板变量，避免买家或书名中出现占位符时被二次替换。
+    def replace_token(match):
+        name = match.group(1)
+
+        if name not in replacements:
+            raise ValueError(f"未知模板变量: {name}")
+
+        return replacements[name]
+
+    gate = re.sub(
+        r"@@([A-Z_]+)@@",
+        replace_token,
+        GATE_TEMPLATE,
+    )
+
+    return BODY_RE.sub(
+        lambda match: match.group(0) + "\n" + gate,
+        html,
+        count=1,
+    )
+
+
+def atomic_write_text(path, content):
+    """先在目标目录写入临时文件，再使用 os.replace 原子替换。
+
+    临时文件与目标文件位于同一目录，避免跨文件系统替换失败。
+    发生异常时清理临时文件，保留原有目标文件。
+    """
+    target = os.path.abspath(os.fspath(path))
+    directory = os.path.dirname(target)
+    filename = os.path.basename(target)
+
+    if not filename:
+        raise ValueError("输出文件名不能为空")
+
+    if not os.path.isdir(directory):
+        raise ValueError(f"输出目录不存在: {directory}")
+
+    tmp_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=directory,
+            prefix=f".{filename}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(
+                    f"[警告] 临时文件清理失败: {tmp_path} ({exc})",
+                    file=sys.stderr,
+                )
+
+
+def default_out_path(src):
+    """生成默认输出路径，避免非 .html 扩展名导致覆盖原文件。"""
+    root, ext = os.path.splitext(src)
+
+    if ext.lower() in (".html", ".htm"):
+        return root + "_商业版.html"
+
+    return src + "_商业版.html"
+
+
+def selftest():
+    """执行离线自检，不读取电子书文件，不访问网络，不依赖第三方库。"""
+    checks = 0
+
+    def check(condition, message):
+        nonlocal checks
+
+        if not condition:
+            raise AssertionError(message)
+
+        checks += 1
+
+    def expect_value_error(func, message):
+        try:
+            func()
+        except ValueError:
+            check(True, message)
+        else:
+            check(False, message)
+
+    buyer = '测试买家 "张三" \\ 特殊字符\n</script> & \u2028\u2029'
+    book = '测试书名《示例》 "A&B" </script><b>标题</b>'
+    secret = "selftest-secret-仅用于离线自检"
+    webhook = "https://example.com/stat?source=ebook&version=1"
+
+    print("[自检] 开始离线自检……")
+
+    # ---------- 激活码稳定性 ----------
+    activation1 = make_activation(buyer, book, secret)
+    activation2 = make_activation(buyer, book, secret)
+
+    check(activation1 == activation2, "相同输入未生成稳定的激活码")
+    check(
+        bool(re.fullmatch(r"[0-9A-F]{12}", activation1)),
+        "激活码格式错误",
+    )
+
+    expected_activation = hmac.new(
+        secret.encode("utf-8"),
+        f"{buyer}|{book}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:12].upper()
+
+    check(
+        activation1 == expected_activation,
+        "激活码与旧版 HMAC 算法不兼容",
+    )
+
+    check(
+        activation1 != make_activation(buyer + "2", book, secret),
+        "更换买家后激活码未变化",
+    )
+    check(
+        activation1 != make_activation(buyer, book + "2", secret),
+        "更换书名后激活码未变化",
+    )
+    check(
+        activation1 != make_activation(buyer, book, secret + "2"),
+        "更换密钥后激活码未变化",
+    )
+
+    print("[自检] 激活码稳定性与兼容性通过")
+
+    # ---------- 章节解锁码 ----------
+    code2 = make_chapter_code(buyer, book, 2, secret)
+    code3 = make_chapter_code(buyer, book, 3, secret)
+
+    check(
+        code2 == make_chapter_code(buyer, book, 2, secret),
+        "章节解锁码不稳定",
+    )
+    check(code2 != code3, "不同章节使用了相同解锁码")
+    check(code2 != activation1, "章节解锁码与整书激活码相同")
+    check(
+        bool(re.fullmatch(r"[0-9A-F]{12}", code2)),
+        "章节解锁码格式错误",
+    )
+    check(
+        code2 != make_chapter_code(buyer + "2", book, 2, secret),
+        "章节解锁码未绑定买家",
+    )
+
+    check(
+        parse_lock_chapters(" 3,2,2, 5, ") == [2, 3, 5],
+        "章节号排序或去重错误",
+    )
+    check(parse_lock_chapters("") == [], "空章节配置解析错误")
+
+    expect_value_error(
+        lambda: parse_lock_chapters("0,2"),
+        "未拒绝章节号 0",
+    )
+    expect_value_error(
+        lambda: parse_lock_chapters("2,-3"),
+        "未拒绝负章节号",
+    )
+    expect_value_error(
+        lambda: parse_lock_chapters("2,abc"),
+        "未拒绝非数字章节号",
+    )
+
+    print("[自检] 章节解锁码与章节参数解析通过")
+
+    # ---------- 买家签名与安全字面量 ----------
+    sig = make_stat_signature(buyer, book, secret)
+
+    check(
+        sig == make_stat_signature(buyer, book, secret),
+        "统计身份签名不稳定",
+    )
+    check(
+        bool(re.fullmatch(r"[0-9a-f]{64}", sig)),
+        "统计签名格式错误",
+    )
+    check(
+        sig != make_stat_signature(buyer + "2", book, secret),
+        "统计签名未绑定买家",
+    )
+    check(
+        sig != make_stat_signature(buyer, book + "2", secret),
+        "统计签名未绑定书名",
+    )
+    check(
+        json.loads(js_literal(buyer)) == buyer,
+        "买家 JSON 字面量无法正确还原",
+    )
+    check(
+        json.loads(js_literal(book)) == book,
+        "书名 JSON 字面量无法正确还原",
+    )
+    check(
+        "</script>" not in js_literal(buyer).lower(),
+        "买家内容可能提前结束内联脚本",
+    )
+    check(
+        "<" not in js_literal(book),
+        "书名包含未转义的 HTML 敏感字符",
+    )
+    check(
+        "\u2028" not in js_literal(buyer)
+        and "\u2029" not in js_literal(buyer),
+        "JavaScript 行分隔符未转义",
+    )
+
+    print("[自检] 买家签名与特殊字符处理通过")
+
+    # ---------- webhook 基本校验 ----------
+    check(
+        validate_webhook("", resolve_dns=False) == "",
+        "未启用统计时应允许空 webhook",
+    )
+    check(
+        validate_webhook(webhook, resolve_dns=False) == webhook,
+        "合法 HTTPS webhook 被错误拒绝",
+    )
+    check(
+        validate_webhook(
+            "http://example.com:8080/stat",
+            resolve_dns=False,
+        ) == "http://example.com:8080/stat",
+        "合法 HTTP webhook 被错误拒绝",
+    )
+
+    invalid_webhooks = [
+        "javascript:alert(1)",
+        "file:///tmp/stat",
+        "ftp://example.com/stat",
+        "data:text/plain,hello",
+        "//example.com/stat",
+        "https://",
+        "https://localhost/stat",
+        "http://localhost.localdomain/stat",
+        "https://internal.local/stat",
+        "http://127.0.0.1/stat",
+        "http://127.1/stat",
+        "http://2130706433/stat",
+        "http://10.0.0.1/stat",
+        "http://172.16.0.1/stat",
+        "http://192.168.1.1/stat",
+        "http://169.254.169.254/stat",
+        "http://0.0.0.0/stat",
+        "http://[::1]/stat",
+        "http://[fc00::1]/stat",
+        "http://[fe80::1]/stat",
+        "http://[::ffff:127.0.0.1]/stat",
+        "https://user:password@example.com/stat",
+        "https://example.com:99999/stat",
+        "https://example.com/stat#fragment",
+        "https://example.com/\nstat",
+        " https://example.com/stat",
+        "https://example.com\\@localhost/stat",
+    ]
+
+    for url in invalid_webhooks:
+        expect_value_error(
+            lambda url=url: validate_webhook(url, resolve_dns=False),
+            f"未拒绝非法 webhook: {url!r}",
+        )
+
+    print("[自检] webhook 格式及非公网地址校验通过")
+
+    # ---------- HTML 注入 ----------
+    source = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>离线自检</title></head>
+<BODY class="ebook" data-test="a>b">
+<nav><h2>目录</h2></nav>
+<main>
+    <h1>第一章</h1>
+    <p>第一章正文</p>
+    <section>
+        <h2>第二章</h2>
+        <p>第二章受保护正文</p>
+    </section>
+    <section>
+        <h1>第三章</h1>
+        第三章纯文本正文
+        <div><p>第三章受保护正文</p></div>
+    </section>
+    <h2>第四章</h2>
+    <p>第四章公开正文</p>
+</main>
+</BODY>
+</html>"""
+
+    output = inject_gate(
+        source,
+        activation1,
+        book,
+        [2, 3],
+        webhook,
+        buyer=buyer,
+        sig=sig,
+        chapter_codes={2: code2, 3: code3},
+        secret=secret,
+    )
+
+    required_fragments = [
+        'id="__gate"',
+        'id="__gateForm"',
+        'id="__act"',
+        'id="__gateMsg"',
+        "var __ACT = " + js_literal(activation1.lower()),
+        "var __LOCKED = [2,3]",
+        "var __BUYER = " + js_literal(buyer),
+        "var __BOOK = " + js_literal(book),
+        "var __SIG = " + js_literal(sig),
+        "var __WEBHOOK = " + js_literal(webhook),
+        "var __MAX_ATTEMPTS = 5",
+        "var __HEARTBEAT_MS = 30000",
+        "function __unlock()",
+        "function checkCode(options)",
+        "activation_attempts",
+        "错误次数已达上限，请联系卖家",
+        "function installChapterLocks()",
+        "querySelectorAll('h1,h2')",
+        "function createChapterMask(state)",
+        "function restoreChapter(state)",
+        "function markChapterNode(node, state)",
+        "data-ebook-chapter-locked",
+        "__ebook-chapter-mask",
+        "chapter_unlock",
+        code2.lower(),
+        code3.lower(),
+        "function reportStat(ev, useBeacon)",
+        "buyer: __BUYER",
+        "sig: __SIG",
+        "type: 'open'",
+        "type: 'unlock'",
+        "type: 'heartbeat'",
+        "type: 'close'",
+        "navigator.sendBeacon",
+        "keepalive: !!useBeacon",
+        "function elapsedSince(start, now)",
+        "dur: elapsedSince(__openTs, now)",
+        "activeDur: activeDuration(now)",
+        "document.visibilityState",
+        "visibilitychange",
+        "sendHeartbeat('resume')",
+        "__lastHeartbeatTs",
+        "function stopHeartbeat()",
+        "function scheduleHeartbeat()",
+        "window.clearTimeout",
+        "window.setTimeout",
+        "pagehide",
+        "pageshow",
+        "DOMContentLoaded",
+        "第一章正文",
+        "第二章受保护正文",
+        "第三章纯文本正文",
+        "第四章公开正文",
+    ]
+
+    for fragment in required_fragments:
+        check(
+            fragment in output,
+            f"HTML 注入缺少关键片段: {fragment!r}",
+        )
+
+    check(
+        output.count('id="__gate"') == 1,
+        "激活门被重复注入",
+    )
+    check(
+        '<BODY class="ebook" data-test="a>b">' in output,
+        "原始 body 属性被破坏",
+    )
+    check(
+        output.index('id="__gate"') < output.index("第一章正文"),
+        "激活门未注入到正文之前",
+    )
+    check(
+        html_lib.escape(book, quote=True) in output,
+        "激活门标题未进行 HTML 转义",
+    )
+    check(
+        secret not in output,
+        "签名密钥不应写入 HTML",
+    )
+    check(
+        buyer not in output,
+        "含特殊字符的原始买家字符串被直接写入 HTML",
+    )
+    check(
+        output.lower().count("</script>") == 1,
+        "用户输入导致内联脚本提前结束",
+    )
+    check(
+        "setInterval(" not in output,
+        "统计脚本仍在使用无条件 setInterval",
+    )
+    check(
+        "Date.now()-window.__openTs||0" not in output,
+        "仍然存在旧版时长计算表达式",
+    )
+    check(
+        not re.search(r"@@[A-Z_]+@@", output),
+        "HTML 模板存在未替换的占位符",
+    )
+
+    print("[自检] 激活门、章节锁和阅读统计关键片段通过")
+
+    # ---------- 无统计、无章节模式 ----------
+    plain_output = inject_gate(
+        source,
+        activation1,
+        book,
+        [],
+        "",
+        buyer=buyer,
+        secret=secret,
+    )
+
+    check(
+        "var __LOCKED = []" in plain_output,
+        "空章节列表生成错误",
+    )
+    check(
+        "navigator.sendBeacon" not in plain_output,
+        "未配置 webhook 时不应生成 Beacon 请求",
+    )
+    check(
+        "window.fetch(" not in plain_output,
+        "未配置 webhook 时不应生成 fetch 请求",
+    )
+    check(
+        "window.setTimeout(" not in plain_output,
+        "未配置 webhook 时不应启动统计定时器",
+    )
+    check(
+        'id="__gate"' in plain_output,
+        "无统计模式下激活门缺失",
+    )
+
+    expect_value_error(
+        lambda: inject_gate(
+            "<html><head></head></html>",
+            activation1,
+            book,
+            [],
+            "",
+            buyer=buyer,
+            secret=secret,
+        ),
+        "缺少 body 的 HTML 未被拒绝",
+    )
+
+    expect_value_error(
+        lambda: inject_gate(
+            output,
+            activation1,
+            book,
+            [],
+            "",
+            buyer=buyer,
+            secret=secret,
+        ),
+        "未拒绝重复商业化包装",
+    )
+
+    expect_value_error(
+        lambda: inject_gate(
+            source,
+            activation1,
+            book,
+            [],
+            webhook,
+            buyer="",
+            secret=secret,
+        ),
+        "启用统计但缺少买家标识时未报错",
+    )
+
+    check(
+        default_out_path("book.HTML") == "book_商业版.html",
+        "大写 HTML 扩展名输出路径错误",
+    )
+    check(
+        default_out_path("book.htm") == "book_商业版.html",
+        "HTM 扩展名输出路径错误",
+    )
+    check(
+        default_out_path("book") == "book_商业版.html",
+        "无扩展名输入可能覆盖原文件",
+    )
+
+    print("[自检] 无统计模式、异常输入和默认输出路径通过")
+    print(f"[OK] 离线自检全部通过，共 {checks} 项检查")
+    print("[说明] 自检验证 Python 逻辑和 HTML 关键片段，不执行浏览器 JS。")
+
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="电子书商业化包装：激活码锁书、章节解锁、阅读统计",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例:\n"
+            "  python commercialize.py ebook.html "
+            "--buyer 买家ID --book 书名 --secret 自定义密钥 "
+            "--lock-chapters 2,3 "
+            "--webhook https://example.com/stat "
+            "--out 商业版.html\n\n"
+            "  python commercialize.py --selftest"
+        ),
+    )
+
+    # 使用可选位置参数，确保 --selftest 不依赖任何外部文件。
+    ap.add_argument(
+        "src",
+        nargs="?",
+        help="md2ebook 生成的电子书 HTML",
+    )
+    ap.add_argument(
+        "--buyer",
+        default=None,
+        help="买家ID",
+    )
+    ap.add_argument(
+        "--book",
+        default=None,
+        help="书名",
+    )
+    ap.add_argument(
+        "--secret",
+        default=DEFAULT_SECRET,
+        help="激活码、章节解锁码和统计签名密钥",
+    )
+    ap.add_argument(
+        "--lock-chapters",
+        default="",
+        help="逗号分隔的需解锁章节号，例如 2,3,5",
+    )
+    ap.add_argument(
+        "--webhook",
+        default="",
+        help="阅读统计上报地址（可选，仅支持 HTTP(S) 公网地址）",
+    )
+    ap.add_argument(
+        "--out",
+        default=None,
+        help="商业版 HTML 输出路径",
+    )
+    ap.add_argument(
+        "--selftest",
+        action="store_true",
+        help="执行离线自检，无需提供电子书、买家或书名",
+    )
+
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        try:
+            return selftest()
+        except Exception as exc:
+            print(f"[自检失败] {exc}", file=sys.stderr)
+            return 1
+
+    if not args.src:
+        ap.error("请提供电子书 HTML 文件路径 src")
+
+    if args.buyer is None or not args.buyer.strip():
+        ap.error("必须提供非空的 --buyer 买家ID")
+
+    if args.book is None or not args.book.strip():
+        ap.error("必须提供非空的 --book 书名")
+
+    if not args.secret or not args.secret.strip():
+        ap.error("--secret 密钥不能为空")
+
+    if args.out is not None and not args.out.strip():
+        ap.error("--out 输出路径不能为空")
+
+    try:
+        lock = parse_lock_chapters(args.lock_chapters)
+        webhook = validate_webhook(
+            args.webhook,
+            resolve_dns=not os.environ.get("EBOOK_ALLOW_LOCAL_WEBHOOK"),
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    out_path = args.out or default_out_path(args.src)
+
+    if os.path.normcase(os.path.realpath(args.src)) == os.path.normcase(
+        os.path.realpath(out_path)
+    ):
+        ap.error("输出文件不能与原始电子书相同，请通过 --out 指定其他路径")
+
+    if args.secret == DEFAULT_SECRET:
+        print(
+            "[警告] 当前使用默认密钥，正式出书请通过 --secret 指定独立密钥。",
+            file=sys.stderr,
+        )
+
+    if webhook and webhook.lower().startswith("http://"):
+        print(
+            "[警告] 当前 webhook 使用明文 HTTP，建议改用 HTTPS 保护买家信息。",
+            file=sys.stderr,
+        )
+
+    try:
+        with open(args.src, "r", encoding="utf-8-sig", newline="") as src_file:
+            source_html = src_file.read()
+
+        activation = make_activation(
+            args.buyer,
+            args.book,
+            args.secret,
+        )
+
+        sig = make_stat_signature(
+            args.buyer,
+            args.book,
+            args.secret,
+        )
+
+        chapter_codes = {
+            chapter: make_chapter_code(
+                args.buyer,
+                args.book,
+                chapter,
+                args.secret,
+            )
+            for chapter in lock
+        }
+
+        output_html = inject_gate(
+            source_html,
+            activation,
+            args.book,
+            lock,
+            webhook,
+            buyer=args.buyer,
+            sig=sig,
+            chapter_codes=chapter_codes,
+            secret=args.secret,
+        )
+
+        atomic_write_text(out_path, output_html)
+
+    except UnicodeDecodeError as exc:
+        print(
+            f"[错误] 无法按 UTF-8 读取电子书: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        return 1
+
+    print(f"[OK] 商业版: {out_path}")
+    print(f"[OK] 买家: {args.buyer}")
+    print(f"[OK] 书名: {args.book}")
+    print(f"[OK] 激活码: {activation}")
+
+    if lock:
+        print(f"[OK] 锁定章节: {lock}")
+
+        for chapter in lock:
+            print(f"[OK] 第 {chapter} 章解锁码: {chapter_codes[chapter]}")
+
+    if webhook:
+        print(f"[OK] 统计上报: {webhook}")
+        print(f"[OK] 买家统计签名: {sig}")
+        print(f"[OK] 可见页面心跳间隔: {HEARTBEAT_MS // 1000} 秒")
+
+    print(f"[OK] 激活码及章节码尝试次数上限: {MAX_ATTEMPTS} 次")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

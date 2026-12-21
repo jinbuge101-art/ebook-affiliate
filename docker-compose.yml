@@ -1,0 +1,63 @@
+# ebook-studio · docker compose 一键起
+#
+#   cp .env.example .env      # 先改掉里面的密码和密钥
+#   docker compose up -d
+#   open http://localhost:8902
+#
+# 两个服务分开跑，是因为它们的暴露面不同：
+#   后台 8902 只给你自己用（建议再加一层反代 + 域名 + HTTPS）
+#   订单 8901 要给买家访问（必须能被公网/局域网打开）
+# 合在一个容器里会把后台也顶到公网，风险更大。
+
+services:
+  admin:
+    build: .
+    container_name: ebook-admin
+    restart: unless-stopped
+    command: >
+      python -X utf8 converters/admin_console.py
+      --host 0.0.0.0 --port 8902
+      --aff-db /data/aff.db
+      --orders-db /data/orders.db
+      --settings-db /data/admin_settings.db
+      --backup-dir /data/backups
+    ports:
+      - "8902:8902"
+    volumes:
+      - ebook-data:/data
+    env_file:
+      - .env
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8902/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  orders:
+    build: .
+    container_name: ebook-orders
+    restart: unless-stopped
+    command: >
+      python -X utf8 converters/ebook_orders.py
+      --db /data/orders.db serve --host 0.0.0.0 --port 8901
+    ports:
+      - "8901:8901"
+    volumes:
+      - ebook-data:/data
+    env_file:
+      - .env
+    environment:
+      EBOOK_AFF_DB: /data/aff.db
+      EBOOK_BOOKS_FILE: /data/books.json
+      EBOOK_BOOK_DIR: /data/books
+      EBOOK_SETTINGS_DB: /data/admin_settings.db
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8901/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  ebook-data:

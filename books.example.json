@@ -1,0 +1,16 @@
+{
+  "我的第一本书": {
+    "title": "我的第一本书",
+    "amount_cents": 9900,
+    "description": "这里写一句卖点，会显示在购买页上。",
+    "file": "book1.html",
+    "refundable": true
+  },
+  "另一本书": {
+    "title": "另一本书",
+    "amount_cents": 19900,
+    "description": "第二本书的简介。",
+    "file": "book2.html",
+    "refundable": true
+  }
+}

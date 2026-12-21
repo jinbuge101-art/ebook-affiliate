@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ebook-studio"
+version = "1.0.0"
+description = "把原始素材变成可卖的 HTML 电子书：出书 + 加密交付 + 分销结算 + 后台管理"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ebook-studio" }]
+
+dependencies = [
+    "markdown>=3.10,<4",
+    "pycryptodome>=3.24,<4",
+    "qrcode[pil]>=8.0",
+    "pillow>=11.0",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+tts = ["edge-tts>=7.0"]
+
+[project.scripts]
+ebook-studio = "start:cli"
+
+[tool.setuptools]
+py-modules = ["start", "md2ebook", "ebook_tpl"]

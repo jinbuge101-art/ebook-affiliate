@@ -1,0 +1,171 @@
+# 出书工作室 · ebook-studio
+
+把原始素材变成**能卖的 HTML 电子书**：出书 → 加密交付 → 收款 → 分钱，一条链路跑完。
+
+> 交付物是**单文件 HTML 电子书**（同屏/多屏同步滚动、全文搜索、目录、高亮、问答、朗读），
+> 不是 PDF。PDF 做不到这些交互，所以不做成主格式。
+
+---
+
+## 一、5 分钟上手
+
+### Windows
+
+```
+1. 装 Python 3.10+（安装时勾选 "Add Python to PATH"）
+2. 双击 启动.bat
+3. 浏览器自动打开 http://127.0.0.1:8902，用 .env 里的 ADMIN_PASSWORD 登录
+```
+
+### Linux / macOS / Docker
+
+```bash
+# 本机
+./start.sh
+
+# 或 Docker
+cp .env.example .env     # 先改掉里面的密码和密钥
+docker compose up -d
+open http://localhost:8902
+```
+
+第一次启动会自动完成这些事，**不需要你设任何环境变量**：
+
+| 自动做的事 | 说明 |
+|---|---|
+| 生成 `.env` | 5 把随机密钥（管理员密码、支付验签、激活码签名、订单令牌、正文加密） |
+| 建数据目录 | 默认 `~/.ebook-studio/`（books / backups / output 子目录） |
+| 生成 `books.json` | 从 `books.example.json` 复制，改成你的书名价格即可 |
+| 体检 | 6 组检查，缺什么直接告诉你装哪一条 |
+| 拉起服务 | 后台 8902 + 订单 8901，等端口就绪后开浏览器 |
+
+单独跑体检：
+
+```bash
+python scripts/doctor.py        # 只体检
+python scripts/doctor.py --fix  # 缺的目录和配置自动补齐
+```
+
+---
+
+## 二、跑通第一单（4 步）
+
+| 步骤 | 在哪做 | 做什么 |
+|---|---|---|
+| ① 上传你的书 | 把 HTML 放进 `~/.ebook-studio/books/` | 在 `books.json` 里写书名、价格（`amount_cents` 单位是**分**，99 元 = 9900）、文件名 |
+| ② 传收款码 | 后台「💰 收款码直收」 | 传微信/支付宝收款码图片，**不需要商户号、不需要营业执照、零费率** |
+| ③ 建分销员 | 后台「分销员管理」 | 填名字，系统生成推广码 |
+| ④ 发链接 | 复制推广链接 | `http://你的地址:8901/buy?book=书名&ref=推广码` |
+
+买家侧流程：打开链接 → 填邮箱/昵称 → 点「生成订单号」→ 扫码付款（备注填订单号后 6 位）
+→ 点「我已付款」→ 你在后台点「确认收款」→ 订单转 `paid`、激活码自动生成、佣金自动计算。
+
+---
+
+## 三、模块清单
+
+### 出书链路
+
+| 输入 | 转换器 | 说明 |
+|---|---|---|
+| Markdown | `md2ebook.py` | 主链路，单文件 HTML |
+| Word / PDF / EPUB | `converters/doc2md.py` | 需 pandoc / pdftotext |
+| 音频 / 视频 | `converters/audio2book.py` | 需转录器 |
+| 微信群聊 | `converters/chat2book.py` | 群记录成书 |
+| 公众号合集 | `converters/gzh2book.py` | 文章合集成书 |
+
+### 增强与输出
+
+| 功能 | 脚本 | 依赖 |
+|---|---|---|
+| AI 摘要 / 导读 / 复习卡 | `converters/ai_enhance.py` | 任一 OpenAI 兼容接口（`EB_API`） |
+| 听书版（分章 mp3 + 播放器） | `converters/tts2book.py` | `edge-tts` |
+| 激活码锁书 + 章节付费 + 阅读统计 | `converters/commercialize.py` | 无 |
+| EPUB / PDF / 连载推文 | `converters/exporters.py` | pandoc + wkhtmltopdf（PDF 可选） |
+
+### 售卖链路
+
+| 模块 | 文件 | 作用 |
+|---|---|---|
+| 订单服务 | `converters/ebook_orders.py` | 下单、支付回调、下载签名、发书 |
+| 收款码直收 | `converters/pay_qr.py` | 卖家传码 → 买家扫码 → 卖家确认 → 出书 |
+| 分销结算 | `converters/ebook_affiliate.py` | 两级佣金、整数分、幂等、提现台账 |
+| 后台管理 | `converters/admin_console.py` | 9 个页面 + 2FA + 备份 + CSV 导出 |
+| 加密交付 | `converters/ebook_drm.py` + `.js` | ChaCha20 正文加密 + HMAC 水印，`file://` 可用 |
+| 渲染模板 | `ebook_tpl.py` | CSS/JS/HTML 三套模板内置，不依赖外部文件 |
+
+---
+
+## 四、防转售（四层，已实测）
+
+| 层 | 做法 | 防什么 |
+|---|---|---|
+| 1 | 正文 ChaCha20 加密，密钥按 `买家|订单|指纹` PBKDF2 派生 | 直接转发文件给别人打不开 |
+| 2 | 付费章节**真切割**：锁定章节正文不进产物，只留密文 | Ctrl+U 看不到付费内容 |
+| 3 | 章节密钥按章派生 `sha256(baseKey + "|chapter|" + N)` | 泄露一章不连累整本 |
+| 4 | HMAC-SHA256 隐形水印（meta + 不可见 div） | 泄露后能定位到哪个买家 |
+
+**边界要说清**：水印是隐形的，能**定位泄露源**，但不能**阻止复制**。前端锁不是 DRM，
+销售材料里别写成 DRM。
+
+---
+
+## 五、自检
+
+```bash
+python run_tests.py
+```
+
+10 个模块、229 项检查，任何一项失败退出码非 0。
+
+| 模块 | 项数 |
+|---|---|
+| 渲染模板 | 31 |
+| DRM 加密 | 24 |
+| 付费门与章节切割 | 129 |
+| 分销引擎 | 25 |
+| 订单服务 | 21 |
+| 后台管理 | 27 |
+| 收款码直收 | 25 |
+| 后台运维 | 29 |
+| 后台支付 | 33 |
+| 后台安全 | 35 |
+
+---
+
+## 六、坑位记录（弯路全记）
+
+1. **`.env` 路径必须用正斜杠** — 写 `C:\Users\...`，被 shell 的 `source` 加载时反斜杠被当转义符吃掉，变成 `C:Usersadmin...`，报 `[Errno 2]`。`start.py` 写入时已自动转换。
+2. **模板不能再依赖外部文件** — 原来按固定相对路径 import 开发机上的 `intensivecolearn_book.py`，换机器连 `--help` 都崩。已内置为 `ebook_tpl.py`。
+3. **确认收款必须是一个事务** — 分两步（`confirm_paid` + `sync_order_status`）时，中间失败就是「钱收了、书没出」。现在是 `fulfill_order()` 单事务：确认 + 转 paid + 出激活码。
+4. **激活码算法只能有一份** — `pay_qr` 必须调用 `ebook_orders.make_activation`，自己另写一套会导致买家拿到的码在阅读器里验不过。
+5. **中文字体必须装** — Docker 里不装 `fonts-noto-cjk`，导出 PDF 全是方块。
+6. **MSYS 路径**：传给 Windows 程序（pandoc / wkhtmltopdf / pdftotext / ffmpeg）必须 `D:/` 原生路径，`/d/` 会失败。
+7. **本地模型互斥锁**：`ai_enhance` 会取锁，占用时退出（≤14B）。
+8. **后台单线程会冻死**：已改 `ThreadingHTTPServer` + 1MB body 上限 + 30s 超时。
+9. **`ADMIN_PASSWORD` 无默认值**：缺失直接退出（fail-closed），不给弱默认。
+10. **加密模式缺参数直接 exit 2**：`--buyer` / `--order` / 密钥任一缺失都不出书。
+
+---
+
+## 七、环境变量
+
+见 `.env.example`。必填 5 个，`start.py` 自动生成：
+
+| 变量 | 用途 |
+|---|---|
+| `ADMIN_PASSWORD` | 后台登录密码 |
+| `EBOOK_PAY_SECRET` | 支付回调验签 |
+| `EBOOK_ACT_SECRET` | 激活码 / 统计签名 |
+| `EBOOK_ORDER_TOKEN` | 订单查询与下载签名 |
+| `EBOOK_DRM_SECRET` | 正文加密主密钥 |
+
+可选：`EBOOK_DATA_DIR`、`EBOOK_BOOKS_FILE`、`EBOOK_BOOK_DIR`、`EBOOK_AFF_DB`、
+`EBOOK_SETTINGS_DB`、`EBOOK_HOLD_DAYS`、`EBOOK_ADMIN_PORT`、`EBOOK_ORDERS_PORT`、
+`EBOOK_PAYMENT_URL`、`EBOOK_DEBUG`。
+
+---
+
+## 八、许可证
+
+MIT。见 `LICENSE`。
