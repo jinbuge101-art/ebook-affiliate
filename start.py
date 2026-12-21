@@ -66,13 +66,16 @@ def load_env(path):
 
 
 def _env_safe(val):
-    """把 Windows 反斜杠路径转成正斜杠。
+    r"""把 Windows 反斜杠路径转成正斜杠。
 
     坑：.env 里写 C:\Users\<用户名>\.ebook-studio，一旦被 shell 的
     `source` / `set -a` 加载，反斜杠会被当转义符吃掉，路径变成
-    C:Usersadmin.ebook-studio（实测报 [Errno 2] No such file or directory）。
+    C:Users<用户名>.ebook-studio（实测报 [Errno 2] No such file or directory）。
     Python 自己读 .env 不受影响，但 Docker entrypoint、make、bash 脚本
     都会踩。统一写正斜杠，Python 和 shell 都能正确解析。
+
+    注意 docstring 必须带 r 前缀：里面有 \U 序列，非 raw 会被
+    Python 当 Unicode 转义，直接 SyntaxError（实测踩过）。
     """
     if os.sep == "\\" and isinstance(val, str) and ("\\" in val or os.sep in val):
         # 只转路径样子的值，不碰密钥（密钥里也可能有反斜杠，但那不影响使用）
