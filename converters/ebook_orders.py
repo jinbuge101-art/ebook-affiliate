@@ -1141,14 +1141,24 @@ class OrderService:
 
             created_at = now_text()
 
+            # 激活码绑定用哪个标识（2026-12-21 修 · 致命）：
+            # 出书端 commercialize.py --buyer 的语义是「买家标识」，卖家实际填的
+            # 通常是买家姓名/邮箱。而这里原来硬用 buyer_id，于是「卖家按姓名出书 +
+            # 订单按 ID 发码」= 买家付钱后拿到的码打不开书（实测两码不同：
+            # 40CECEFB9349 vs 5AD42B9A1107）。
+            # 现在：回调带非空 buyer_name 时按 buyer_name 绑定，与出书端对齐；
+            # buyer_name 为空时退回 buyer_id（老行为不变）。
+            # 已发出的老码不受影响：HTML 里的 expected 是出书时算的那个值。
+            act_bind = (data.buyer_name or "").strip() or data.buyer_id
+
             activation = make_activation(
-                data.buyer_id,
+                act_bind,
                 data.book_key,
                 self.config.act_secret,
             )
 
             stat_sig = make_stat_signature(
-                data.buyer_id,
+                act_bind,
                 data.book_key,
                 self.config.act_secret,
                 self.config.stat_json,
