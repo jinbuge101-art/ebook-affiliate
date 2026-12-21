@@ -707,6 +707,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self.handle_api_health()
             return
+        if path == "/api/selfcheck":
+            self.handle_api_selfcheck()
             return
         if path == "/api/audit":
             self.handle_api_audit(qs)
@@ -962,6 +964,80 @@ class AdminHandler(BaseHTTPRequestHandler):
         fa = self.admin_db.get_2fa()
         info["two_factor"] = bool(fa and fa.get("enabled"))
         json_response(self, info)
+
+    def handle_api_selfcheck(self):
+        """配置体检：把「能打开页面但卖不出书」的卡点直接摆在首页。
+
+        客户不会看日志，只会觉得「系统坏了」。这里逐项检查并给一句人话建议。
+        """
+        if not self._require_auth():
+            return
+        items = []
+
+        def add(key, label, ok, detail="", hint="", level="fail"):
+            items.append({"key": key, "label": label, "ok": bool(ok),
+                          "detail": detail, "hint": "" if ok else hint,
+                          "level": "ok" if ok else level})
+
+        # 1. 可售书目
+        books_file = os.environ.get("EBOOK_BOOKS_FILE", "")
+        book_count = 0
+        if books_file and os.path.exists(books_file):
+            try:
+                with open(books_file, encoding="utf-8") as f:
+                    book_count = len(json.load(f) or {})
+            except Exception:
+                book_count = 0
+        add("books", "可售书目", book_count > 0,
+            f"已配置 {book_count} 本" if book_count else "一本书都没配",
+            "在系统设置里填书目文件路径，或直接编辑 books.json 加一本书")
+
+        # 2. 收款方式：至少一种能收钱
+        qr_ok = False
+        try:
+            qrs = pay_qr.list_qr(self._payqr_db())
+            qr_ok = any(q.get("has_image") for q in qrs)
+        except Exception:
+            qr_ok = False
+        manual_ok = str(self.admin_db.get_setting("pay.manual.enabled")).lower() == "true"
+        add("pay", "收款方式", qr_ok or manual_ok,
+            ("已上传收款码" if qr_ok else ("仅手工补单" if manual_ok else "没有任何收款方式")),
+            "在系统设置里上传微信/支付宝收款码，买家才能自助付款")
+
+        # 3. 分销比例
+        try:
+            l1 = int(self.admin_db.get_setting("rates.level1_bps") or 0)
+        except Exception:
+            l1 = 0
+        add("rates", "一级佣金比例", 0 < l1 <= 5000,
+            f"{l1/100:.1f}%",
+            "一级佣金建议 20%-40%；0 或超过 50% 都会让分销员不愿意推",
+            level="warn")
+
+        # 4. 订单库可写
+        try:
+            n = len(ebook_orders.list_orders(self.orders_db_path, limit=1))
+            add("orders", "订单库", True, f"可读（样本 {n} 条）", "")
+        except Exception as exc:
+            add("orders", "订单库", False, str(exc), "检查数据目录是否可写")
+
+        # 5. 密钥类配置是否还是示例值
+        weak = []
+        for k in ("pay.alipay.app_id", "pay.wechat.mch_id"):
+            v = self.admin_db.get_setting(k)
+            if v and ("test" in str(v).lower() or len(str(v)) < 6):
+                weak.append(k)
+        add("secrets", "支付密钥", not weak, "已配置" if not weak else "疑似示例值",
+            "正式收款前把示例密钥换成真实商户参数", level="warn")
+
+        bad = [i for i in items if not i["ok"] and i["level"] == "fail"]
+        warn = [i for i in items if not i["ok"] and i["level"] == "warn"]
+        json_response(self, {
+            "ok": not bad,
+            "summary": ("一切就绪，可以开卖" if not bad and not warn else
+                        (f"{len(bad)} 项会挡住成交" if bad else f"{len(warn)} 项建议优化")),
+            "items": items,
+        })
 
     # ---------- 备份 ----------
     def handle_api_backups_list(self):
@@ -1983,12 +2059,16 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not verify_token(token):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # 页面同样要发安全头（2026-12-21 修）：此前只有 JSON 响应带，
+            # 后台页面本身可被 iframe 套壳做点击劫持，XSS 也少了 nosniff 兜底。
+            security_headers(self)
             self.end_headers()
             self.wfile.write(LOGIN_PAGE_HTML.encode("utf-8"))
             return
 
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        security_headers(self)
         self.end_headers()
         self.wfile.write(ADMIN_PAGE_HTML.encode("utf-8"))
 
@@ -2229,6 +2309,34 @@ tr:hover { background: rgba(255,255,255,0.03); }
     gap: 1rem;
     margin-bottom: 1.5rem;
 }
+/* 配置体检条：把「打不开卖不了」的卡点直接摆在首页，客户不用读日志 */
+.selfcheck-bar { margin-bottom: 1.25rem; }
+.selfcheck-bar:empty { display: none; }
+.sc-head {
+    display: flex; align-items: center; gap: .6rem;
+    padding: .7rem .9rem; border-radius: var(--radius);
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 13px; cursor: pointer;
+}
+.sc-head.ok { border-color: #2f9e44; }
+.sc-head.fail { border-color: #e03131; background: rgba(224,49,49,.07); }
+.sc-head.warn { border-color: #e8590c; background: rgba(232,89,12,.07); }
+.sc-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+.sc-head.ok .sc-dot { background: #2f9e44; }
+.sc-head.fail .sc-dot { background: #e03131; }
+.sc-head.warn .sc-dot { background: #e8590c; }
+.sc-list { margin: .5rem 0 0; display: none; }
+.sc-list.open { display: block; }
+.sc-item {
+    display: flex; gap: .6rem; align-items: baseline;
+    padding: .45rem .9rem; font-size: 13px; border-bottom: 1px solid var(--border);
+}
+.sc-item:last-child { border-bottom: 0; }
+.sc-item .k { flex: 0 0 110px; color: var(--muted); }
+.sc-item .v { flex: 1; }
+.sc-item .hint { color: #e8590c; font-size: 12px; }
+.sc-item.bad .v { color: #e03131; }
+
 .card {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -2394,6 +2502,7 @@ input[type="range"] {
         <!-- Dashboard -->
         <section id="dashboard" class="section active">
             <div class="header"><h1>总览 Dashboard</h1></div>
+            <div id="selfcheck-bar" class="selfcheck-bar"></div>
             <div class="card-grid">
                 <div class="card"><h3>分销员数</h3><div class="value" id="dash-aff">0</div></div>
                 <div class="card"><h3>总订单数</h3><div class="value" id="dash-ord">0</div></div>
@@ -3118,7 +3227,30 @@ async function logout() {
 }
 
 // Dashboard
+async function loadSelfcheck() {
+    const bar = document.getElementById("selfcheck-bar");
+    if (!bar) return;
+    let d;
+    try { d = await api("/api/selfcheck"); } catch(e) { return; }
+    const bad = (d.items||[]).filter(i=>!i.ok && i.level==="fail");
+    const warn = (d.items||[]).filter(i=>!i.ok && i.level==="warn");
+    const cls = bad.length ? "fail" : (warn.length ? "warn" : "ok");
+    let html = '<div class="sc-head '+cls+'" onclick="document.getElementById(\'sc-list\').classList.toggle(\'open\')">'
+        + '<span class="sc-dot"></span><strong>配置体检</strong><span>'+esc(d.summary||"")+'</span>'
+        + '<span style="margin-left:auto;color:var(--muted);font-size:12px">点开看明细</span></div>';
+    html += '<div class="sc-list" id="sc-list">';
+    (d.items||[]).forEach(i=>{
+        const bad2 = !i.ok;
+        html += '<div class="sc-item '+(bad2?"bad":"")+'">'
+            + '<span class="k">'+esc(i.label)+'</span>'
+            + '<span class="v">'+esc(i.detail||"")+(bad2&&i.hint?'<div class="hint">建议：'+esc(i.hint)+'</div>':"")+'</span></div>';
+    });
+    html += '</div>';
+    bar.innerHTML = html;
+}
+
 async function loadDashboard() {
+    loadSelfcheck();
     const d = await api("/api/overview");
     document.getElementById("dash-aff").textContent = d.affiliate_count || 0;
     document.getElementById("dash-ord").textContent = d.order_count || 0;

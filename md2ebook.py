@@ -453,7 +453,23 @@ def main():
         sys.stderr.write("[ERROR] 读取文件失败：%s（%s）\n" % (a.input, exc))
         sys.exit(2)
     title = a.title or os.path.splitext(os.path.basename(a.input))[0]
-    os.makedirs(a.out, exist_ok=True)
+    # --out 两种语义都接受（2026-12-21 修）：
+    #   以 .html 结尾 = 指定成品文件路径（客户最直觉的用法）
+    #   其他          = 输出目录，文件名自动生成
+    # 旧行为把 "demo.html" 当目录建，产出 demo.html/xxx_电子书_yyy.html，
+    # 客户在 demo.html 旁边找不到书，会以为出书失败。
+    _out_is_file = a.out.lower().endswith((".html", ".htm"))
+    if _out_is_file:
+        out_dir = os.path.dirname(os.path.abspath(a.out)) or "."
+        explicit_fn = os.path.basename(a.out)
+    else:
+        out_dir = a.out
+        explicit_fn = ""
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        sys.stderr.write("[ERROR] 输出目录无法创建：%s（%s）\n" % (out_dir, exc))
+        sys.exit(2)
 
     promo_cfg = None
     if a.promo:
@@ -477,7 +493,14 @@ def main():
     # 这里在源头兜底，保证任何调用方都不会再踩。
     _safe = re.sub(r'[\\/:*?"<>|：]', "-", str(title))
     _safe = re.sub(r"\s+", " ", _safe).strip()[:80]
-    out_fn = os.path.join(a.out, f"{_safe}_电子书_{sig}.html")
+    if explicit_fn:
+        out_fn = os.path.join(out_dir, explicit_fn)
+        # 显式给的文件名若已存在，不静默覆盖付费成品
+        if os.path.exists(out_fn):
+            _stem, _ext = os.path.splitext(explicit_fn)
+            out_fn = os.path.join(out_dir, f"{_stem}_{sig}{_ext}")
+    else:
+        out_fn = os.path.join(out_dir, f"{_safe}_电子书_{sig}.html")
     with open(out_fn, "w", encoding="utf-8") as f:
         f.write(html)
 
