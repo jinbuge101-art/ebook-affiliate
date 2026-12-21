@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """并发压测：多线程同时下单/提现，验证不重复计佣、不透支。"""
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import sqlite3
 import sys
 import threading
 
-sys.path.insert(0, r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters")
+sys.path.insert(0, CONV)
 os.environ.setdefault("PYTHONPATH", "")
 
 from ebook_affiliate import AffiliateEngine  # noqa: E402
 
-DB = r"C:/Users/admin/AppData/Local/hermes/cache/scratch/aff_conc.db"
+DB = os.path.join(BASE, "aff_conc.db")
 if os.path.exists(DB):
     os.remove(DB)
 

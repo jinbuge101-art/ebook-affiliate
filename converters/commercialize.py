@@ -887,6 +887,7 @@ html.__ebook-gated body > *:not(#__gate) * {
     'use strict';
 
     var __ACT = @@ACT@@;
+    var __ACT_ALIAS = @@ACT_ALIAS@@;
     var __LOCKED = @@LOCKED@@;
     var __CHAPTER_CODES = @@CHAPTER_CODES@@;
     var __WEBHOOK = @@WEBHOOK@@;
@@ -1031,7 +1032,8 @@ html.__ebook-gated body > *:not(#__gate) * {
             return false;
         }
 
-        if (value === options.expected) {
+        if (value === options.expected ||
+            (options.aliases && options.aliases.indexOf(value) !== -1)) {
             storageRemove(options.attemptKey);
             options.message.textContent = '';
             options.input.value = '';
@@ -1087,6 +1089,7 @@ html.__ebook-gated body > *:not(#__gate) * {
             message: __gateMsg,
             label: '激活码',
             expected: __ACT,
+            aliases: __ACT_ALIAS,
             attemptKey: 'activation_attempts'
         })) {
             return;
@@ -1616,6 +1619,8 @@ def inject_gate(
     chapter_cipher=None,
     drm_base_key=None,
     drm_js_path=None,
+    buyer_name="",
+    buyer_id="",
 ):
     """在 <body> 后注入激活门、章节锁和阅读统计脚本。
 
@@ -1652,6 +1657,21 @@ def inject_gate(
 
     if sig is None:
         sig = make_stat_signature(buyer, book, secret)
+
+    # ---- 多绑定兼容（2026-12-21 修）----
+    # 致命问题：出书端 --buyer 卖家实际填姓名/邮箱，订单服务历史上按 buyer_id 发码，
+    # 两个码不同 → 买家付钱打不开书。单靠「订单侧优先用 buyer_name」只解决一半：
+    # 已经按 buyer_id 打包的书，遇到带姓名的回调仍然打不开（final_unlock 实测 FAIL）。
+    #
+    # 正确做法是让「书」接受所有可能绑定，而不是猜订单侧会用哪个：
+    #   --buyer-name / --buyer-id 显式给出别名时，把每个别名算出的码都收进白名单。
+    # 白名单只影响「哪些码能开这本书」，不改变主激活码算法，老码继续有效。
+    alias_codes = []
+    for alias in (buyer_name or "").strip(), (buyer_id or "").strip():
+        if alias and alias != buyer.strip():
+            code = make_activation(alias, book, secret)
+            if code not in alias_codes:
+                alias_codes.append(code)
 
     if not isinstance(sig, str) or not re.fullmatch(
         r"[0-9a-fA-F]{64}",
@@ -1713,6 +1733,7 @@ def inject_gate(
     replacements = {
         "BOOK_HTML": html_lib.escape(book, quote=True),
         "ACT": js_literal(activation.strip().lower()),
+        "ACT_ALIAS": js_literal([c.lower() for c in alias_codes]),
         "LOCKED": js_literal(chapters),
         "CHAPTER_CODES": js_literal(normalized_codes),
         "WEBHOOK": js_literal(webhook),
@@ -2274,6 +2295,16 @@ def main(argv=None):
         help="买家ID",
     )
     ap.add_argument(
+        "--buyer-name",
+        default="",
+        help="买家姓名/邮箱别名；与 --buyer 同时给出时，两种绑定算出的码都能开这本书",
+    )
+    ap.add_argument(
+        "--buyer-id",
+        default="",
+        help="买家ID别名；用于兼容订单侧按 buyer_id 发码的历史订单",
+    )
+    ap.add_argument(
         "--book",
         default=None,
         help="书名",
@@ -2398,6 +2429,8 @@ def main(argv=None):
             sig=sig,
             chapter_codes=chapter_codes,
             secret=args.secret,
+            buyer_name=getattr(args, "buyer_name", ""),
+            buyer_id=getattr(args, "buyer_id", ""),
         )
 
         atomic_write_text(out_path, output_html)

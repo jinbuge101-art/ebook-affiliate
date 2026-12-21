@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import sqlite3
 import subprocess
 import sys
@@ -13,10 +14,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PY = r"C:/Users/admin/AppData/Local/Programs/Python/Python310/python.exe"
-ORD = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters/ebook_orders.py"
-AFF = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters/ebook_affiliate.py"
-BASE = r"C:/Users/admin/AppData/Local/hermes/cache/scratch"
+
+
+
+
 ODB = os.path.join(BASE, "e2e_orders.db")
 ADB = os.path.join(BASE, "e2e_aff.db")
 PORT = 18901
@@ -124,7 +125,7 @@ try:
     R["8_佣金合计4455"] = (sum(got.values()) == 4455, sum(got.values()))
 
     # 5. 激活码与 commercialize 算法一致
-    sys.path.insert(0, r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters")
+    sys.path.insert(0, CONV)
     import commercialize as cm
     expect = cm.make_activation("买家甲", "AI员工", ACT_SEC)
     R["9_激活码算法与commercialize一致"] = (expect == act, f"期望{expect} 实际{act}")

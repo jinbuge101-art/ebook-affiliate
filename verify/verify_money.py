@@ -2,13 +2,14 @@
 """资金全链路实测：下单→释放→提现→审核→打款→余额归零。"""
 import json
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import sqlite3
 import subprocess
 import sys
 
-PY = r"C:/Users/admin/AppData/Local/Programs/Python/Python310/python.exe"
-AFF = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters/ebook_affiliate.py"
-DB = r"C:/Users/admin/AppData/Local/hermes/cache/scratch/aff_money.db"
+
+
+DB = os.path.join(BASE, "aff_money.db")
 
 if os.path.exists(DB):
     os.remove(DB)

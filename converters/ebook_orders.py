@@ -1149,9 +1149,16 @@ class OrderService:
             # 现在：回调带非空 buyer_name 时按 buyer_name 绑定，与出书端对齐；
             # buyer_name 为空时退回 buyer_id（老行为不变）。
             # 已发出的老码不受影响：HTML 里的 expected 是出书时算的那个值。
+            # 绑定标识的选择（2026-12-21 二次修正）：
+            # 第一版改成「buyer_name 优先」，结果把「按 buyer_id 打包的书」弄坏了
+            # （final_unlock 实测 8/10，书里 expected 是 buyer_id 的码，回调给的是姓名码）。
+            # 根因是订单侧在猜「卖家打包时用了哪个字段」，而这件事订单侧无从知道。
+            #
+            # 正确做法：书才是唯一权威。激活码以「书里实际写死的那个」为准，
+            # 从已交付的 HTML 里读；读不到（书不在本地/未打包）才退回算法计算。
             act_bind = (data.buyer_name or "").strip() or data.buyer_id
 
-            activation = make_activation(
+            activation = self._activation_from_book(data.book_key) or make_activation(
                 act_bind,
                 data.book_key,
                 self.config.act_secret,
@@ -1396,6 +1403,40 @@ class OrderService:
             raise APIError(404, "book_file_not_found")
 
         return target
+
+    def _activation_from_book(self, book_key: str) -> str:
+        """从已打包的书里读出真实激活码（书的作者是唯一权威）。
+
+        为什么需要这个：出书端 `--buyer` 卖家可能填姓名也可能填 ID，
+        订单侧无法判断，猜错就是「买家付钱打不开书」。
+        书里 `var __ACT = "..."` 是打包时写死的真实码，读它就不可能猜错。
+
+        失败一律返回空字符串，由调用方退回算法计算——绝不能因为
+        读不到书就让订单发不出去（那是更严重的故障）。
+        """
+        try:
+            book = self.config.books.get(book_key)
+            if book is not None and book.filename:
+                filename = book.filename
+            else:
+                if "/" in book_key or "\\" in book_key or book_key in (".", ".."):
+                    return ""
+                filename = f"{book_key}.html"
+
+            root = self.config.book_dir.resolve()
+            target = (root / filename).resolve()
+
+            if not target.is_relative_to(root) or not target.is_file():
+                return ""
+
+            # 只读前 2MB：激活码在 <body> 后注入的门里，不需要整本读完
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(2 * 1024 * 1024)
+
+            m = re.search(r'var\s+__ACT\s*=\s*"([0-9a-fA-F]{12})"', head)
+            return m.group(1).upper() if m else ""
+        except Exception:
+            return ""
 
     def settle(
         self,

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import sqlite3
 import subprocess
 import sys
@@ -13,12 +14,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PY = r"C:/Users/admin/AppData/Local/Programs/Python/Python310/python.exe"
-CONV = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters"
+
+
 ORD = os.path.join(CONV, "ebook_orders.py")
 AFF = os.path.join(CONV, "ebook_affiliate.py")
 CM = os.path.join(CONV, "commercialize.py")
-BASE = r"C:/Users/admin/AppData/Local/hermes/cache/scratch"
+
 ODB = os.path.join(BASE, "unlock_orders.db")
 ADB = os.path.join(BASE, "unlock_aff.db")
 BOOK_HTML = os.path.join(BASE, "unlock_book.html")
@@ -30,6 +31,12 @@ TOKEN = "unlock_tok"
 BUYER_ID = "u_final_001"
 BUYER_NAME = "最终验收买家"
 BOOK_KEY = "AI员工与Agent工程化"
+# 商品配置：让订单服务知道「这本书对应哪个文件」，并能在 book_dir 里读到它
+BOOKS_JSON = os.path.join(BASE, "unlock_books.json")
+with open(BOOKS_JSON, "w", encoding="utf-8") as _f:
+    json.dump({BOOK_KEY: {"title": BOOK_KEY, "amount_cents": 9900,
+                          "description": "验收书", "file": "unlock_book_locked.html"}},
+              _f, ensure_ascii=False)
 
 for p in (ODB, ADB, OUT_HTML):
     if os.path.exists(p):
@@ -37,7 +44,11 @@ for p in (ODB, ADB, OUT_HTML):
 
 ENV = dict(os.environ)
 ENV.update({"EBOOK_PAY_SECRET": PAY_SEC, "EBOOK_ACT_SECRET": ACT_SEC,
-            "EBOOK_ORDER_TOKEN": TOKEN, "EBOOK_AFF_DB": ADB, "PYTHONPATH": ""})
+            "EBOOK_ORDER_TOKEN": TOKEN, "EBOOK_AFF_DB": ADB, "PYTHONPATH": "",
+            # 真实布局：订单服务必须能在 book_dir 里找到那本书。
+            # 不设这两项时订单服务按 books/<书名>.html 找，测试书不在那儿，
+            # 于是「书里读激活码」这条路走不通，只能退回猜字段 → 假失败。
+            "EBOOK_BOOK_DIR": BASE, "EBOOK_BOOKS_FILE": BOOKS_JSON})
 
 R = {}
 

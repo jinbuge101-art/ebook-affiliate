@@ -2,13 +2,14 @@
 """独立验收 ebook_affiliate.py：不信自检，自己造场景跑。"""
 import json
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import sqlite3
 import subprocess
 import sys
 
-PY = r"C:/Users/admin/AppData/Local/Programs/Python/Python310/python.exe"
-AFF = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters/ebook_affiliate.py"
-DB = r"C:/Users/admin/AppData/Local/hermes/cache/scratch/aff_verify.db"
+
+
+DB = os.path.join(BASE, "aff_verify.db")
 
 if os.path.exists(DB):
     os.remove(DB)
@@ -112,7 +113,7 @@ R["10_退款全部void"] = (all(x[0] == "void" for x in vrows), [x[0] for x in v
 
 # 10. 费率超限校验
 r = subprocess.run([PY, "-X", "utf8", AFF, "--db",
-                    r"C:/Users/admin/AppData/Local/hermes/cache/scratch/aff_bad.db",
+                    os.path.join(BASE, "aff_bad.db"),
                     "init", "--rate1", "6000"],
                    capture_output=True, text=True, encoding="utf-8", errors="replace")
 R["11_费率>50%被拒"] = (r.returncode != 0, (r.stdout + r.stderr).strip()[:100])

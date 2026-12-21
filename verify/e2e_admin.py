@@ -2,6 +2,7 @@
 """后台真机验收：真起服务 + 真浏览器 + 真 API 调用。"""
 import json
 import os
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
 import shutil
 import subprocess
 import sys
@@ -9,9 +10,9 @@ import time
 import urllib.error
 import urllib.request
 
-PY = r"C:/Users/admin/AppData/Local/Programs/Python/Python310/python.exe"
-CONV = r"D:/2016AI/workbuddy/10-Projects/ebook-studio/converters"
-BASE = r"C:/Users/admin/AppData/Local/hermes/cache/scratch"
+
+
+
 WORK = os.path.join(BASE, "admin_e2e")
 PORT = 18903
 PW = "AdminTest2026"
@@ -87,11 +88,14 @@ try:
 finally:
     _probe.close()
 
+# cwd 必须是 converters/：admin_console.py 用 `import admin_security` 等同目录模块，
+# 换到别的 cwd 就 ModuleNotFoundError（原来能跑纯属 WORK 恰好在同盘同层的巧合）。
+# 数据库路径全部用绝对路径，所以 cwd 不影响数据落点。
 proc = subprocess.Popen([PY, "-X", "utf8", os.path.join(CONV, "admin_console.py"),
                          "--aff-db", AFF, "--orders-db", ORD,
                          "--settings-db", os.path.join(WORK, "admin_settings.db"),
                          "--port", str(PORT)],
-                        env=ENV, cwd=WORK, stdout=subprocess.PIPE,
+                        env=ENV, cwd=CONV, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                         errors="replace")
 ready = False
@@ -243,6 +247,25 @@ try:
         })""")
         R["20_设置页有费率项"] = (st_page["hasRate"] is True, f"click={clicked} rate={st_page['hasRate']}")
         R["21_设置页有收款项"] = (st_page["hasPay"] is True, st_page["hasPay"])
+
+        # 22. 配置体检（Muse01 要求补）：先清 Cookie 验未登录必须 401，再登录验五项齐全
+        saved_cookie = _COOKIE[0]
+        _COOKIE[0] = ""
+        st_sc, _ = api("/api/selfcheck")
+        R["22_体检未登录401"] = (st_sc == 401, st_sc)
+        _COOKIE[0] = saved_cookie
+        st_sc2, body_sc = api("/api/selfcheck")
+        ok_sc = False
+        detail = f"{st_sc2}"
+        if st_sc2 == 200:
+            try:
+                d = body_sc if isinstance(body_sc, dict) else json.loads(body_sc)
+                items = d.get("items") or d.get("checks") or []
+                ok_sc = len(items) >= 5 and all("ok" in i for i in items)
+                detail = f"{st_sc2} 项数={len(items)} 摘要={str(d.get('summary', ''))[:40]}"
+            except Exception as exc:
+                detail = f"{st_sc2} 解析失败 {exc}"
+        R["23_体检登录后五项齐全"] = (ok_sc, detail)
 
         pg.screenshot(path=os.path.join(WORK, "admin_shot.png"), full_page=True)
         b.close()
