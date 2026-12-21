@@ -3915,6 +3915,49 @@ loadDashboard();
 
 
 # ============ 服务器启动 ============
+AUTO_BACKUP_HOURS = 24   # 自动备份间隔；0 或负数=不自动备份
+
+
+def _auto_backup_loop(admin_db, aff_engine, orders_db_path, backup_dir, backup_keep):
+    """常驻自动备份：启动后先等一个间隔，之后每 AUTO_BACKUP_HOURS 小时一次。
+
+    为什么不在启动瞬间就备一次：客户刚装完就备一份空库没意义，
+    还会把 backup_keep 的名额占掉。先等一个周期，让真实数据先产生。
+    每轮都写 backup_log + audit，出问题能在后台看到「上次自动备份什么时候」。
+    """
+    if AUTO_BACKUP_HOURS <= 0:
+        return
+    interval = AUTO_BACKUP_HOURS * 3600
+    # 拆成小段睡眠：避免一次性 sleep 24h 时，进程被要求退出还要等满一个周期
+    while True:
+        slept = 0
+        while slept < interval:
+            time.sleep(min(300, interval - slept))
+            slept += 300
+        try:
+            dbs = [getattr(aff_engine, "db_path", ""), orders_db_path,
+                   getattr(admin_db, "db_path", "")]
+            dbs = [p for p in dbs if p and os.path.isfile(p)]
+            if not dbs:
+                continue
+            ok, msg, manifest = ops.backup_databases(dbs, backup_dir, label="auto")
+            size = sum(f.get("size", 0) for f in manifest.get("files", []))
+            try:
+                admin_db.add_backup_log(manifest.get("dir", ""), size, ok, msg)
+                admin_db.add_audit("backup_auto", {"ok": ok, "message": msg},
+                                   "system", "127.0.0.1")
+            except Exception:
+                pass
+            if ok:
+                ops.prune_backups(backup_dir, keep=backup_keep)
+                print(f"[{now_str()}] 自动备份完成：{msg}")
+            else:
+                print(f"[{now_str()}] [错误] 自动备份失败：{msg}", file=sys.stderr)
+        except Exception as exc:
+            # 备份线程绝不能死：死了客户就再也不知道自己没备份了
+            print(f"[{now_str()}] [错误] 自动备份线程异常：{exc}", file=sys.stderr)
+
+
 def run_server(port, admin_db, aff_engine, orders_db_path, admin_password,
                bind_host="127.0.0.1", backup_dir="", backup_keep=20,
                tls_cert="", tls_key=""):
@@ -3954,6 +3997,22 @@ def run_server(port, admin_db, aff_engine, orders_db_path, admin_password,
 
     print(f"[{now_str()}] 管理后台已启动: {scheme}://{bind_host}:{port}")
     print(f"[{now_str()}] 备份目录: {backup_dir or '（未配置，备份功能不可用）'}")
+
+    # 自动备份线程（2026-12-21 补）：此前只有手动点「创建备份」，
+    # 客户一旦忘记点，数据库坏了就是全丢。这里起一个常驻守护线程，
+    # 每 AUTO_BACKUP_HOURS 小时自动备份一次并保留 N 份，不需要客户配 cron。
+    if backup_dir:
+        t = threading.Thread(
+            target=_auto_backup_loop,
+            args=(admin_db, aff_engine, orders_db_path, backup_dir, backup_keep),
+            daemon=True, name="auto-backup",
+        )
+        t.start()
+        print(f"[{now_str()}] 自动备份已启用：每 {AUTO_BACKUP_HOURS} 小时一次，"
+              f"保留 {backup_keep} 份")
+    else:
+        print(f"[{now_str()}] [警告] 未配置备份目录，自动备份未启用", file=sys.stderr)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
