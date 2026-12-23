@@ -1069,6 +1069,83 @@ class OrderService:
 
         return f"/download?{query}"
 
+    def _settle_existing_order(
+        self,
+        conn: sqlite3.Connection,
+        existing: sqlite3.Row,
+        data: Any,
+        raw_payload: str,
+    ) -> dict[str, Any]:
+        """把「已建单但未付款」的订单补成已付款并发码。
+
+        为什么需要：买家正常流程是「先点立即购买建单 → 再去扫码付款 → 支付回调」。
+        订单在第一步就已存在（status=unpaid、activation=""），
+        老代码在回调里看到 existing 就直接 return，于是付了钱也永远拿不到书。
+        这是「付钱拿不到货」级别，比发错码更严重。
+        """
+        act_bind = (data.buyer_name or "").strip() or data.buyer_id
+
+        activation = self._activation_from_book(data.book_key) or make_activation(
+            act_bind,
+            data.book_key,
+            self.config.act_secret,
+        )
+
+        stat_sig = make_stat_signature(
+            act_bind,
+            data.book_key,
+            self.config.act_secret,
+            self.config.stat_json,
+        )
+
+        paid_at = now_text()
+
+        conn.execute(
+            """
+            UPDATE orders
+               SET status = 'paid',
+                   activation = ?,
+                   stat_sig = ?,
+                   paid_at = ?,
+                   raw_payload = ?
+             WHERE order_ref = ?
+            """,
+            (
+                activation,
+                stat_sig,
+                paid_at,
+                raw_payload,
+                existing["order_ref"],
+            ),
+        )
+
+        # 分佣：与新建订单路径完全一致（bind_referral + record_conversion）。
+        # 只有真的从 unpaid 翻到 paid 才会走到这里，重复回调进不来，
+        # 所以不会重复分钱。
+        engine = self.new_engine()
+
+        bind_referral_safely(
+            engine,
+            existing["buyer_id"],
+            existing["ref_code"] or "",
+        )
+
+        call_affiliate(
+            engine,
+            "record_conversion",
+            order_ref=existing["order_ref"],
+            buyer_id=existing["buyer_id"],
+            amount_cents=existing["amount_cents"],
+            product_id=existing["book_key"],
+            occurred_at=paid_at,
+        )
+
+        updated = find_order(conn, existing["order_ref"])
+        if updated is None:
+            raise APIError(500, "order_lost_after_settle")
+
+        return self.order_response(updated)
+
     def order_response(
         self,
         row: sqlite3.Row | dict[str, Any],
@@ -1131,6 +1208,18 @@ class OrderService:
                     or existing["amount_cents"] != data.amount_cents
                 ):
                     raise APIError(409, "order_conflict")
+
+                # 买家先点「立即购买」建了单（status=unpaid），随后才付款回调。
+                # 老代码在这里直接 return 旧行，结果：付了钱，订单还是 unpaid，
+                # activation 是空字符串，买家永远拿不到书（实测 order_ref
+                # ORD20261222D475460C：status=unpaid、activation=""）。
+                #
+                # 现在：已存在但还没付的订单，走「补发」——生成激活码并翻成 paid。
+                # 已 paid 的订单保持幂等，重复回调不会重复发码。
+                if existing["status"] == "unpaid":
+                    return self._settle_existing_order(
+                        conn, existing, data, raw_payload
+                    )
 
                 return self.order_response(existing)
 

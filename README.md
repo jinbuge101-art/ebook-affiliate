@@ -169,3 +169,31 @@ python run_tests.py
 ## 八、许可证
 
 MIT。见 `LICENSE`。
+
+---
+
+## 九、v1.1.0 新增（2026-12-23）
+
+| 能力 | 文件 | 说明 |
+|---|---|---|
+| 密文切割（真切割） | `converters/commercialize.py` | 锁定章节正文**从 HTML 里彻底移除**，只留密文块；`--lock-titles` 按章节名锁，`--lock-chapters` 按真实章号锁（旧版按 DATA 下标锁，实测锁错章） |
+| 付款后补发 | `converters/ebook_orders.py` | 先建单（unpaid）再付回调的老坑：回调不再直接 return 旧行，改为补发激活码并翻 paid |
+| 一键总控 | `studio.py` | `python studio.py md 书稿.md --title 书名 --enhance ai,lock,epub` 五种来源类型一条命令出书 |
+| 文章转书 | `article2book.py` | 单篇文章（公众号/网页/MD）直接出书，自带排版预处理 |
+| 批量精修 | `repolish_all.py` | 已有书稿批量重排版 |
+| 密文切割验收 | `verify/e2e_drm_cut.py` | 真浏览器验：Ctrl+U 拿不到付费章正文、阅读器不崩 |
+| 部署文档 | `DEPLOYMENT.md` | HTTPS 红线、反代 TLS 样例、对账导出 |
+| 样板 | `samples/` | 一篇文章 → 纯电子书 + 商业版锁 3 章（含截图） |
+
+自检与验收（本机实测，v1.1.0）：
+
+```
+run_tests.py        10/10
+verify_affiliate    12/12
+verify_money         5/5
+verify_concurrency   4/4
+e2e_orders          21/21
+e2e_admin           23/23
+final_unlock        10/10
+e2e_drm_cut         16/16   ← 新增
+```

@@ -537,6 +537,7 @@ function showChapter(i, animate) {
     wrap.appendChild(el);
     setTimeout(() => { animating = false; }, 400);
   } else { if (old) old.remove(); wrap.appendChild(el); }
+  if (typeof __rescanLocks === 'function') { __rescanLocks(); }
   restoreHls();
   highlightChapter(i);
   window.scrollTo({top:0});
@@ -582,6 +583,7 @@ function renderScroll(i) {
   c._html = (volFirst(i) ? volGuideHTML(c.vol - 1) : '') + chapterHTML(c);
   const holder = document.getElementById('holder-' + i);
   if (holder) { const frag = document.createElement('div'); frag.innerHTML = c._html; holder.replaceWith(...frag.children); }
+  if (typeof __rescanLocks === 'function') { __rescanLocks(); }
   restoreHls();
   highlightChapter(i);
 }

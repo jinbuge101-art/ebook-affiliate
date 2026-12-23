@@ -1,0 +1,15 @@
+{
+  "_说明": "书末推广页配置。所有字段可选：填了显示，没填/留空/图片不存在则整项自动不渲染。qr/avatar 字段可写本地图片路径（自动内嵌base64）或 http(s)/data: 链接",
+  "brand": "你的品牌名",
+  "tagline": "一句话定位/slogan",
+  "avatar": "头像.png",
+  "intro": "一段自我介绍或导读文案",
+  "cards": [
+    {"icon": "📘", "title": "卡片标题", "desc": "说明文字", "link": "https://...", "qr": "二维码.png"}
+  ],
+  "qr_main": "大二维码.png",
+  "qr_main_label": "扫码加入xxx群",
+  "cta": "按钮文字，如：去公众号领资料",
+  "cta_link": "https://...",
+  "footer": "底部小字：品牌 · 年份"
+}

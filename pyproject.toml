@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ebook-studio"
-version = "1.0.0"
+version = "1.1.0"
 description = "把原始素材变成可卖的 HTML 电子书：出书 + 加密交付 + 分销结算 + 后台管理"
 readme = "README.md"
 requires-python = ">=3.10"

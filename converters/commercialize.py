@@ -121,6 +121,98 @@ def js_literal(value):
     )
 
 
+def resolve_lock_targets(html, chapter_numbers=None, titles=None):
+    """把「章号」或「章节标题」统一解析成 DATA 里的真实章号（gi）。
+
+    为什么需要这层：`--lock-chapters 2` 的「2」是 DATA 里的第 2 条记录，
+    而 md2ebook 把 `#` 和 `##` 都当章节，所以第 2 条往往是一个 `## 小节`，
+    不是用户以为的「第二章」。实测锁「第二章」实际锁掉了「1.1 成本结构」，
+    付费章正文照旧明文可读 —— 这种错最危险，因为界面看着「已锁定」。
+
+    `--lock-titles` 按名字匹配才是用户能理解的语义。
+    """
+    data = _extract_data(html)
+    if data is None:
+        if _is_encrypted_book(html):
+            raise ValueError(
+                "这本是 --encrypt 全本加密书，整本正文都在密文里，"
+                "不能再做章节锁。章节锁只对明文书有意义。"
+            )
+        raise ValueError("未找到 DATA 数据块，无法解析章节（不是 md2ebook 产出的书？）")
+
+    chapters = data.get("chapters") or []
+    if not chapters:
+        raise ValueError("这本书没有任何章节")
+
+    # 建立 gi → 章节 的映射（gi 缺失时按数组下标）
+    by_number = {}
+    for idx, ch in enumerate(chapters, start=1):
+        by_number[int(ch.get("gi") or idx)] = ch
+
+    result = []
+
+    for number in (chapter_numbers or []):
+        number = int(number)
+        if number not in by_number:
+            raise ValueError(
+                f"第 {number} 章不存在（本书共 {len(chapters)} 章）。"
+                f"现有章号: {sorted(by_number)}"
+            )
+        result.append(number)
+
+    for wanted in (titles or []):
+        wanted = (wanted or "").strip()
+        if not wanted:
+            continue
+        # 先精确匹配，再包含匹配（用户常只写「第二章 用 AI 搭团队」的前半段）
+        hit = [
+            int(ch.get("gi") or i)
+            for i, ch in enumerate(chapters, start=1)
+            if (ch.get("name") or "").strip() == wanted
+        ]
+        if not hit:
+            hit = [
+                int(ch.get("gi") or i)
+                for i, ch in enumerate(chapters, start=1)
+                if wanted in (ch.get("name") or "")
+            ]
+        if not hit:
+            names = [ch.get("name") or "" for ch in chapters]
+            raise ValueError(
+                f"找不到章节「{wanted}」。本书章节：\n  "
+                + "\n  ".join(f"{n}. {nm}" for n, nm in zip(sorted(by_number), names))
+            )
+        result.extend(hit)
+
+    # 去重保序
+    seen = set()
+    out = []
+    for n in result:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+
+    if not out:
+        raise ValueError("没有指定要锁定的章节（用 --lock-chapters 或 --lock-titles）")
+
+    return out
+
+
+def list_chapters(html):
+    """列出书的真实章节，供卖家确认要锁哪几章。"""
+    data = _extract_data(html)
+    if data is None:
+        return []
+    return [
+        (
+            int(ch.get("gi") or i),
+            (ch.get("name") or "").strip(),
+            len((ch.get("notes") or [{}])[0].get("content") or ""),
+        )
+        for i, ch in enumerate(data.get("chapters") or [], start=1)
+    ]
+
+
 def parse_lock_chapters(value):
     """解析逗号分隔的章节号，去重并按升序排列。"""
     if not value or not value.strip():
@@ -924,6 +1016,13 @@ html.__ebook-gated body > *:not(#__gate) * {
         // 解密结果来自我们自己的签名产物，不是用户输入；仍用 textContent 之外的
         // 方式还原会破坏书稿排版，因此这里显式信任并保留 HTML 结构。
         holder.innerHTML = text;
+        // 占位符 <p>本章为付费内容…</p> 必须清掉，否则解锁后正文顶上还挂着一句
+        // 「本章为付费内容，请输入本章解锁码阅读」，读者会以为没解开。
+        Array.prototype.forEach.call(box.children, function(child) {
+            if (child.tagName === 'P' && !child.classList.contains('__ebook-chapter-body')) {
+                child.parentNode.removeChild(child);
+            }
+        });
         box.appendChild(holder);
         var lockbox = box.querySelector('.__ebook-lockbox');
         if (lockbox) { lockbox.style.display = 'none'; }
@@ -1232,6 +1331,26 @@ html.__ebook-gated body > *:not(#__gate) * {
         });
     }
 
+    // 真切割专用：把解锁 UI 挂到 data-chapter 占位容器上。
+    // 不走「按 DOM 标题编号」那套逻辑，因为章号来自 DATA.gi。
+    function __attachLockUI(state, box) {
+        if (state.unlocked) {
+            // 上次已解锁：正文还没进 DOM，补一次解密填回去。
+            try {
+                __restoreChapterBody(state.number);
+            } catch (e) {
+                // 解密失败就当没解锁，重新要码。
+                state.unlocked = false;
+            }
+            if (state.unlocked) {
+                return;
+            }
+        }
+
+        var mask = createChapterMask(state);
+        box.appendChild(mask);
+    }
+
     function createChapterMask(state) {
         var mask = document.createElement('div');
 
@@ -1322,6 +1441,42 @@ html.__ebook-gated body > *:not(#__gate) * {
         return mask;
     }
 
+    // 真切割模式下章节是逐页/逐屏渲染的，installChapterLocks 在初始化时
+    // DOM 里还没有占位容器，所以必须每次渲染后重新扫一遍。
+    // 幂等：已建过 state 的章节直接跳过。
+    function __rescanLocks() {
+        if (!__HAS_CIPHER) {
+            return;
+        }
+        var boxes = document.querySelectorAll('.__ebook-locked[data-chapter]');
+        if (!boxes.length) {
+            return;
+        }
+        Array.prototype.forEach.call(boxes, function(box) {
+            var number = parseInt(box.getAttribute('data-chapter'), 10);
+            if (!number || __chapterStates[String(number)]) {
+                return;
+            }
+            var state = {
+                number: number,
+                heading: null,
+                unlocked: storageGet('chapter_' + number + '_unlocked') === '1',
+                nodes: [],
+                textWrappers: [],
+                mask: null,
+                input: null,
+                button: null,
+                message: null
+            };
+            __chapterStates[String(number)] = state;
+            __attachLockUI(state, box);
+        });
+    }
+
+    // 必须挂到 window：ebook_tpl 的 showChapter/renderScroll 在另一个 <script> 里，
+    // 闭包内的函数它们看不见，typeof 判定永远 undefined，锁 UI 永远不挂。
+    window.__rescanLocks = __rescanLocks;
+
     function installChapterLocks() {
         if (!__LOCKED.length) {
             return;
@@ -1332,6 +1487,36 @@ html.__ebook-gated body > *:not(#__gate) * {
         __LOCKED.forEach(function(number) {
             lockedSet[String(number)] = true;
         });
+
+        // 真切割模式：锁定章节在 DOM 里就是一个带 data-chapter 的占位容器，
+        // 章号是 DATA 里的 gi，不是「DOM 里第几个 h1/h2」。
+        // 两套编号不一样：# 和 ## 都算章，所以 DOM 第 3 个标题可能是 ## 小节。
+        // 这里必须优先按 data-chapter 认领，否则解锁码对了也解不到那一章。
+        if (__HAS_CIPHER) {
+            var boxes = Array.prototype.slice.call(
+                document.querySelectorAll('.__ebook-locked[data-chapter]')
+            );
+            boxes.forEach(function(box) {
+                var number = parseInt(box.getAttribute('data-chapter'), 10);
+                if (!lockedSet[String(number)] || __chapterStates[String(number)]) {
+                    return;
+                }
+                var state = {
+                    number: number,
+                    heading: null,
+                    unlocked: storageGet('chapter_' + number + '_unlocked') === '1',
+                    nodes: [],
+                    textWrappers: [],
+                    mask: null,
+                    input: null,
+                    button: null,
+                    message: null
+                };
+                __chapterStates[String(number)] = state;
+                __attachLockUI(state, box);
+            });
+            return;
+        }
 
         // 收集需要参与编号的正文标题。
         // 使用 DOM 实际顺序，而不是用正则分析 HTML 嵌套结构。
@@ -1563,9 +1748,164 @@ def split_chapters(html):
     for idx, (hs, he) in enumerate(heads):
         number = idx + 1
         title = re.sub(r"<[^>]+>", "", html[hs:he]).strip()
-        end = heads[idx + 1][0] if idx + 1 < len(heads) else len(html)
+        if idx + 1 < len(heads):
+            end = heads[idx + 1][0]
+        else:
+            # 最后一章必须停在 </body> 之前，不能切到 len(html)。
+            # 原来切到文件末尾，会把 </body> 后面的 UI 元素（目录抽屉、
+            # 遮罩、关闭按钮）一起当成章节正文加密移除，
+            # 导致 `$('#drawerClose')` 返回 null、整页 JS 抛错。
+            m_body_end = re.search(r"</body\s*>", html[hs:], re.IGNORECASE)
+            end = hs + m_body_end.start() if m_body_end else len(html)
         out.append((number, title, hs, end))
     return out
+
+
+def build_chapter_cipher(html, lock_chapters, buyer, book):
+    """为锁定章节生成真切割密文，返回 (envelope, {章节号: base64密文})。
+
+    密文来源是 `const DATA = {...}` 里的真实章节正文（chapters[].notes[].content），
+    不是 HTML 里的 <h1>/<h2>。原因见 scrub_data_payload 的注释：
+    md2ebook 产出的书，正文由 JS 从 DATA 渲染，DOM 里的 h1/h2 全是 UI 面板标题。
+
+    返回值第一项是 `window.__ENC__` 信封（含派生参数），
+    前端靠它算基钥；没有它章节码输对了也解不开。
+    """
+    import ebook_drm as drm
+
+    data = _extract_data(html)
+    if data is None:
+        raise ValueError("未找到 DATA 数据块，无法真切割（这本不是 md2ebook 产出的书？）")
+
+    salt = hashlib.sha256(("ebook-drm-cut|" + book).encode("utf-8")).digest()[:16]
+    # 指纹与基钥都用固定派生，保证同书同买家重复打包结果一致，售后可复现。
+    fingerprint = hashlib.sha256(
+        ("ebook-drm-cut-fp|" + book).encode("utf-8")
+    ).hexdigest()[:32]
+    base_key = drm.derive_key(buyer, book, fingerprint, salt)
+
+    wanted = {int(n) for n in lock_chapters}
+    cipher = {}
+    for idx, ch in enumerate(data.get("chapters") or [], start=1):
+        number = int(ch.get("gi") or idx)
+        if number not in wanted:
+            continue
+        plain = "\n".join(
+            (note.get("content") or "") for note in (ch.get("notes") or [])
+        )
+        cipher[number] = drm.encrypt_chapter(plain, base_key, number)
+
+    missing = wanted - set(cipher)
+    if missing:
+        raise ValueError(f"这些章节不存在，无法切割: {sorted(missing)}")
+
+    envelope = build_drm_envelope(buyer, book, fingerprint, salt)
+    return envelope, cipher
+
+
+def _has_cipher_payload(html):
+    """确认书里确实有加密占位，没有就说明真切割没生效。"""
+    return "__ebook-locked" in html
+
+
+def build_drm_envelope(buyer, order, fingerprint, salt, iterations=50000):
+    """生成真切割解密所需的 `window.__ENC__` 信封。
+
+    为什么需要：模板里的 `__decryptChapterBody()` 靠 `window.__ENC__`
+    拿到 buyer/order/fp/salt/iter 来派生基钥。`md2ebook --encrypt` 会注入它，
+    但明文书（不加 --encrypt）没有。
+
+    真切割做的是「明文书 + 只加密锁定章节」，整本没有加密包，
+    所以必须自己造这个信封。它只含派生参数，不含任何正文密文。
+    """
+    import base64
+
+    return {
+        "v": 1,
+        "alg": "chacha20-pbkdf2-sha256",
+        "iter": iterations,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "fp": fingerprint,
+        "buyer": buyer,
+        "order": order,
+    }
+
+
+def _extract_data(html):
+    """取出 `const DATA = {...}` 解析成 dict，取不到返回 None。
+
+    注意：这只对「明文书」有效。`md2ebook --encrypt` 产出的书里
+    `const DATA` 是一个解密表达式（`(function(){return EbookDRM.decryptPackage(...)})()`），
+    正文整包在 `window.__ENC__` 的密文里，没有可解析的 JSON 字面量。
+    那种书本来就是全本加密，不需要再做章节切割。
+    """
+    if _is_encrypted_book(html):
+        return None
+    m = re.search(r"(const\s+DATA\s*=\s*)(\{.*?\})(\s*;)", html, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(2))
+    except json.JSONDecodeError:
+        return None
+
+
+def _is_encrypted_book(html):
+    """判断是不是 md2ebook --encrypt 产出的全本加密书。"""
+    return "window.__ENC__" in html and "decryptPackage" in html
+
+
+def scrub_data_payload(html, lock_chapters):
+    """把 md2ebook 生成的 `const DATA = {...}` 里锁定章节的正文换成密文占位。
+
+    为什么必须做：md2ebook 产出的书，正文有两份来源——
+      1) 渲染出来的 DOM（由 JS 从 DATA 生成，**打包时还不存在**）
+      2) `<script>const DATA = {...}` 里的 chapters[].notes[].content ← 真正的源
+    `cut_locked_chapters` 切 DOM 的做法在这类书上完全失效：
+    DOM 里的 <h1>/<h2> 全是「目录」「搜索」「关注」这些 UI 面板标题，
+    按它们切会把 UI 元素一起切掉，而真正的正文还完整躺在 DATA 里。
+
+    实测症状（不修这个的后果）：
+      - 切第 2 章实际切掉的是「目录」面板 → drawerClose/dlist 消失
+      - 整页 JS 抛 `Cannot read properties of null (reading 'addEventListener')`
+      - 付费章正文 `DATA` 里明文原样保留，Ctrl+U 直接拿走
+
+    做法：把锁定章节的 notes[].content 换成占位串 + 密文，
+    其余字段（章节名、字数、目录）原样保留，阅读器仍能正常显示目录和锁定提示。
+    """
+    locked = {int(n) for n in lock_chapters}
+    if not locked:
+        return html
+
+    m = re.search(r"(const\s+DATA\s*=\s*)(\{.*?\})(\s*;)", html, re.S)
+    if not m:
+        return html
+
+    try:
+        data = json.loads(m.group(2))
+    except json.JSONDecodeError:
+        return html
+
+    chapters = data.get("chapters") or []
+    touched = 0
+    for idx, ch in enumerate(chapters, start=1):
+        number = int(ch.get("gi") or idx)
+        if number not in locked:
+            continue
+        for note in ch.get("notes") or []:
+            if note.get("content"):
+                note["content"] = (
+                    '<div class="__ebook-locked" data-chapter="%d">'
+                    '<p>本章为付费内容，请输入本章解锁码阅读。</p></div>' % number
+                )
+                touched += 1
+        ch["locked"] = True
+
+    if not touched:
+        return html
+
+    new_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return html[:m.start(2)] + new_json + html[m.end(2):]
 
 
 def cut_locked_chapters(html, locked_numbers, cipher_map):
@@ -1706,7 +2046,27 @@ def inject_gate(
     if chapter_cipher is not None:
         if drm_base_key is None:
             raise ValueError("真切割模式必须提供 drm_base_key")
-        html = cut_locked_chapters(html, chapters, chapter_cipher)
+        # 正文在 DATA 里，调用方已经用 scrub_data_payload 清过并加密。
+        # 这里不再切 DOM：md2ebook 的书 DOM 里全是 UI 面板 h1/h2，
+        # 按它们切会切掉 drawerClose/dlist 等元素导致整页 JS 崩。
+        if not _has_cipher_payload(html):
+            raise ValueError("真切割模式缺少密文占位，拒绝产出可破解的付费书")
+        # 真切割做的是「明文书 + 只加密锁定章节」，整本没有加密包。
+        # 但模板解密需要 window.__ENC__ 提供派生参数，所以这里自己注入一个。
+        # 没有它，章节码输对了也只会抛 DECRYPT_FAILED（实测踩过）。
+        if _is_encrypted_book(html):
+            raise ValueError(
+                "这本已经是 --encrypt 全本加密书，整本正文都在密文里，"
+                "不需要再做章节真切割。\n"
+                "章节锁（--lock-chapters）只对明文书有意义："
+                "md2ebook.py 书.md --out 书.html（不加 --encrypt），"
+                "再跑 commercialize.py --lock-chapters N --drm-cut"
+            )
+        if not isinstance(drm_base_key, dict) or "salt" not in drm_base_key:
+            raise ValueError(
+                "真切割模式需要 __ENC__ 信封（含 salt/iter/buyer/order），"
+                "请用 build_chapter_cipher() 的返回值"
+            )
 
     if re.search(
         r"""<style\b[^>]*\bid\s*=\s*["']__commercialStyle["']""",
@@ -1751,6 +2111,14 @@ def inject_gate(
         # 否则自检里「</script> 只出现一次」的注入防护断言会被自己破坏。
         "DRM_BLOCK": (
             "<script>\n" + _read_drm_js(drm_js_path) + "\n</script>\n"
+            # 真切割必须自带 __ENC__ 信封：明文书没有整本加密包，
+            # 前端 __decryptChapterBody() 靠它派生基钥。
+            + (
+                "<script>window.__ENC__ = "
+                + json.dumps(drm_base_key, ensure_ascii=False, separators=(",", ":"))
+                + ";</script>\n"
+                if isinstance(drm_base_key, dict) else ""
+            )
         ) if chapter_cipher else "",
     }
 
@@ -2317,7 +2685,22 @@ def main(argv=None):
     ap.add_argument(
         "--lock-chapters",
         default="",
-        help="逗号分隔的需解锁章节号，例如 2,3,5",
+        help=("逗号分隔的需解锁章号，例如 2,3,5。"
+              "注意：章号是书内记录序号，# 和 ## 标题都算一章，"
+              "所以「2」可能是某个 ## 小节而不是第二章。"
+              "拿不准就先跑 --list-chapters 看真实章号，或用 --lock-titles 按名字锁"),
+    )
+    ap.add_argument(
+        "--lock-titles",
+        default="",
+        help=("按章节名锁定，分号分隔，支持只写前半段，例如 "
+              "\"第二章 用 AI 搭团队;第三章 收款与交付\"。"
+              "比 --lock-chapters 更不容易锁错章，推荐用这个"),
+    )
+    ap.add_argument(
+        "--list-chapters",
+        action="store_true",
+        help="只列出这本书的真实章节（章号 + 标题 + 字数）后退出，用来确认该锁哪几章",
     )
     ap.add_argument(
         "--webhook",
@@ -2328,6 +2711,11 @@ def main(argv=None):
         "--out",
         default=None,
         help="商业版 HTML 输出路径",
+    )
+    ap.add_argument(
+        "--drm-cut",
+        action="store_true",
+        help="真切割模式：把锁定章节正文从 HTML 里彻底删除换成密文（推荐，防 Ctrl+U）",
     )
     ap.add_argument(
         "--selftest",
@@ -2347,6 +2735,34 @@ def main(argv=None):
     if not args.src:
         ap.error("请提供电子书 HTML 文件路径 src")
 
+    # --list-chapters 是**只读查询**：看这本书有哪些章、各多少字，好决定锁哪几章。
+    # 它不需要买家ID/书名/密钥，因此必须排在那些校验之前并直接返回。
+    # 早期版本把它放在校验之后，导致「先列章再决定锁谁」这条最常用的命令直接报错。
+    if args.list_chapters:
+        try:
+            with open(args.src, "r", encoding="utf-8-sig", newline="") as probe_file:
+                probe_html = probe_file.read()
+        except OSError as exc:
+            ap.error(f"无法读取电子书文件：{exc}")
+        rows = list_chapters(probe_html)
+        if not rows:
+            print("[错误] 这本书里没找到章节数据", file=sys.stderr)
+            return 1
+        probe_title = (
+            args.book.strip()
+            if (args.book and args.book.strip())
+            else os.path.splitext(os.path.basename(args.src))[0]
+        )
+        print(f"《{probe_title}》共 {len(rows)} 章：")
+        print(f"{'章号':<6}{'字数':<8}标题")
+        for number, name, chars in rows:
+            print(f"{number:<6}{chars:<8}{name}")
+        print(
+            "\n锁哪几章用：--lock-chapters 章号,章号"
+            " 或 --lock-titles \"章节名;章节名\"（推荐后者，不易锁错）"
+        )
+        return 0
+
     if args.buyer is None or not args.buyer.strip():
         ap.error("必须提供非空的 --buyer 买家ID")
 
@@ -2360,7 +2776,16 @@ def main(argv=None):
         ap.error("--out 输出路径不能为空")
 
     try:
+        # 章号/标题的解析要读 HTML 才知道真实章节，所以这里只解析格式，
+        # 真正的 resolve_lock_targets() 在读到文件之后做。
         lock = parse_lock_chapters(args.lock_chapters)
+        lock_titles = [
+            t.strip() for t in (args.lock_titles or "").split(";") if t.strip()
+        ]
+        # 不加 --lock-chapters/--lock-titles 时只做水印+激活门，不锁章，属合法用法。
+        # 早期版本在这里 ap.error 强制要求锁章，把「只加水印」的普通打包也挡住了。
+        if not lock and not lock_titles and not args.list_chapters and args.drm_cut:
+            ap.error("--drm-cut 必须配 --lock-chapters 或 --lock-titles，否则没有章节可切割")
         webhook = validate_webhook(
             args.webhook,
             resolve_dns=not os.environ.get("EBOOK_ALLOW_LOCAL_WEBHOOK"),
@@ -2397,6 +2822,11 @@ def main(argv=None):
         with open(args.src, "r", encoding="utf-8-sig", newline="") as src_file:
             source_html = src_file.read()
 
+        # 章号/标题解析：必须在读到 HTML 之后做（--lock-titles 要匹配书里的章节名）。
+        # 注：--list-chapters 已在参数校验之前只读早退，不在这里处理。
+        if lock or lock_titles:
+            lock = resolve_lock_targets(source_html, lock, lock_titles)
+
         activation = make_activation(
             args.buyer,
             args.book,
@@ -2419,6 +2849,30 @@ def main(argv=None):
             for chapter in lock
         }
 
+        # 真切割：把锁定章节正文从 HTML 里彻底删掉换成密文。
+        # 默认关闭是历史遗留问题——CLI 从来没传过 chapter_cipher/drm_base_key，
+        # 导致「锁定章节」一直只是遮罩，正文是明文，Ctrl+U 直接拿走。
+        # 现在 --drm-cut 显式开启。
+        _cipher = None
+        _base_key = None
+        if getattr(args, "drm_cut", False):
+            if not lock:
+                print("[警告] --drm-cut 需要配合 --lock-chapters 才有意义，已忽略",
+                      file=sys.stderr)
+            else:
+                # 顺序绝对不能反（这里踩过致命坑）：
+                #   ✗ 先 scrub 再 build → build 从已被清空的 DATA 里取正文，
+                #     加密到的是「本章为付费内容」那句占位符本身，
+                #     读者输对章节码解出来还是占位符，正文永久丢失。
+                #   ✓ 先 build（从原始 DATA 取真实正文加密）再 scrub（清掉明文）。
+                _base_key, _cipher = build_chapter_cipher(
+                    source_html, lock, args.buyer, args.book,
+                )
+                source_html = scrub_data_payload(source_html, lock)
+                # 这里只打印「已加密」，不打印 [OK]：真正的校验在 inject_gate 里，
+                # 校验不过会抛错并退出 1。提前打 [OK] 会让人以为已经成功，
+                # 实测出现过「[错误] 缺 __ENC__」紧跟「[OK] 真切割」的误导输出。
+
         output_html = inject_gate(
             source_html,
             activation,
@@ -2431,9 +2885,15 @@ def main(argv=None):
             secret=args.secret,
             buyer_name=getattr(args, "buyer_name", ""),
             buyer_id=getattr(args, "buyer_id", ""),
+            chapter_cipher=_cipher,
+            drm_base_key=_base_key,
         )
 
         atomic_write_text(out_path, output_html)
+
+        if _cipher:
+            # 只有整本书真的写盘成功后才报真切割结果，避免假 OK。
+            print(f"[OK] 真切割：{len(_cipher)} 个章节正文已加密移除")
 
     except UnicodeDecodeError as exc:
         print(
