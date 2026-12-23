@@ -1,0 +1,40 @@
+# 密钥与数据绝不进镜像（P0-5：此前 COPY . . 会把 .env/证书/库烤进镜像层）
+.env
+.env.*
+!.env.example
+certs/
+secrets/
+*.pem
+*.key
+*.crt
+totp-enroll.txt
+
+# 数据库与业务数据
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+books.json
+promo_config.json
+md2ebook_ledger.csv
+backups/
+output/
+md2ebook_output/
+_uploads/
+.verify_tmp/
+
+# 开发杂项
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+_pylibs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.bak
+*.bak_*

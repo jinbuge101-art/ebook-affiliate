@@ -29,6 +29,27 @@ Muse01（外部审计）的结论，我认同并抄在这里：
 
 ## 二、最小可用部署（单机 + 反代）
 
+### 0. 默认路径（推荐先跑通这条）
+
+```bash
+python start.py            # 本机：https://127.0.0.1:8902 后台 / :8901 订单
+# 或
+docker compose up -d       # 端口默认只绑宿主机 127.0.0.1
+```
+
+`start.py` 已接齐后端门禁：后端只绑回环内部端口，8902/8901 是 TLS 终结
+反代（注入固定 Host/Origin、`X-Forwarded-Proto=https`、`X-Real-IP`，
+`EBOOK_TRUSTED_PROXIES` 含 127.0.0.1）；首启自动生成 .env 密钥、自签证书、
+TOTP 绑定（`secrets/totp-enroll.txt`，录入验证器后删除）与在线激活/内容
+密钥。正式域名：设 `ADMIN_ORIGIN`/`EBOOK_READER_ORIGIN` + 真证书
+`EBOOK_TLS_CERT`/`EBOOK_TLS_KEY`，或在宿主机 Caddy/nginx 反代到
+127.0.0.1:8901/8902。compose 备份在独立卷 `ebook-backups`。
+阅读统计报表/查询/上报共用 `EBOOK_STAT_TOKEN` 鉴权，CORS 默认关闭
+（`EBOOK_STAT_CORS_ORIGINS` 白名单）；`create-order` 默认限流
+10/IP/分、5/buyer/分、300/全局/分（环境变量可调）。
+
+下面 1–4 节是绕过启动器、手工直跑后端的等价接线（排障时对照）。
+
 ### 1. 起后台（只绑本机）
 
 ```bash

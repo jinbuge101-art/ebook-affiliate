@@ -7,8 +7,17 @@
  * 与 Python 端 ebook_drm.py 逐字节互通（RFC 8439 向量双向验证过）。
  *
  * 用法：
- *   EbookDRM.mount({pkg: __ENC__, buyer: 'u1', onReady: data => { ... }})
+ *   EbookDRM.mount({pkg: __ENC__, unlockCode: '买家解锁码',
+ *                   onReady: data => { ... }})
  *   data 与生成时的 DATA 完全一致，后续所有阅读功能不用改。
+ *
+ * v2 安全口径（与 ebook_drm.py 逐字节一致）：
+ *   包里的 salt/iter/buyer/order/fp 只是公开派生参数；真正的秘密
+ *   输入是解锁码，它混入 PBKDF2 且不写入 HTML。密文带 HMAC-SHA256
+ *   （Encrypt-then-MAC），无码/错码/篡改一律在验 MAC 处抛错，
+ *   绝不返回部分明文。v1 旧包（无 MAC、无码可解）直接拒绝：
+ *   不兼容，旧包必须重新打包（已发出的旧 HTML 内嵌旧 JS 仍能
+ *   打开，无法追溯修复）。
  */
 (function (global) {
   'use strict';
@@ -250,23 +259,62 @@
     return r;
   }
 
-  function deriveKey(buyer, order, fp, salt, iterations) {
-    var pass = utf8Bytes(buyer + '|' + order + '|' + fp);
+  function normalizeUnlockCode(code) {
+    // 与 Python normalize_unlock_code 逐字一致：去空白/连字符、转小写。
+    if (code === null || code === undefined) return '';
+    return String(code).replace(/\s+/g, '').replace(/-/g, '').toLowerCase();
+  }
+
+  function deriveKey(buyer, order, fp, salt, iterations, unlockCode) {
+    var pass;
+    if (unlockCode === undefined || unlockCode === null) {
+      // v1 旧派生，仅供内部兼容路径；decryptPackage 不走这里。
+      pass = utf8Bytes(buyer + '|' + order + '|' + fp);
+    } else {
+      var code = normalizeUnlockCode(unlockCode);
+      if (!code) throw new Error('UNLOCK_CODE_REQUIRED');
+      pass = utf8Bytes('ebook-drm-v2|' + buyer + '|' + order + '|' + fp + '|' + code);
+    }
     return pbkdf2Cached(pass, salt, iterations, 32);
   }
 
-  function decryptPackage(pkg) {
+  function splitKeys(master, scope) {
+    return {
+      enc: hmacSha256(master, utf8Bytes('ebook-drm-v2|' + scope + '|enc')),
+      mac: hmacSha256(master, utf8Bytes('ebook-drm-v2|' + scope + '|mac'))
+    };
+  }
+
+  function constTimeEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+  }
+
+  function decryptPackage(pkg, unlockCode) {
     if (!pkg || !pkg.ct) throw new Error('缺少加密数据包');
+    if (pkg.v !== 2 || pkg.alg !== 'chacha20-pbkdf2-sha256-hmac-v2' || !pkg.mac) {
+      // v1 旧包无 MAC 且与解锁码零绑定，新读者拒绝（fail-closed，不兼容）。
+      throw new Error('LEGACY_PACKAGE');
+    }
+    if (!normalizeUnlockCode(unlockCode)) throw new Error('UNLOCK_CODE_REQUIRED');
     var salt = b64ToBytes(pkg.salt);
     var nonce = b64ToBytes(pkg.nonce);
     var ct = b64ToBytes(pkg.ct);
     var iter = parseInt(pkg.iter, 10) || 50000;
-    var key = deriveKey(pkg.buyer, pkg.order, pkg.fp, salt, iter);
-    var plain = chacha20(key, nonce, ct, 0);
-
-    // 指纹校验：密钥错或内容被改，这里就失败
-    var fpGot = toHex(sha256bytes(plain));
-    if (fpGot !== pkg.fp) {
+    var master = deriveKey(pkg.buyer, pkg.order, pkg.fp, salt, iter, unlockCode);
+    var keys = splitKeys(master, 'package');
+    // AAD 与 Python _package_aad 逐字一致，公开参数全钉进 MAC。
+    var aad = utf8Bytes('ebook-drm-v2|package|' + pkg.buyer + '|' + pkg.order +
+                        '|' + pkg.fp + '|' + iter + '|' + pkg.salt +
+                        '|' + pkg.nonce + '|');
+    var wantMac = hmacSha256(keys.mac, concatBytes(aad, ct));
+    if (!constTimeEqual(wantMac, b64ToBytes(pkg.mac))) {
+      throw new Error('DECRYPT_FAILED');
+    }
+    var plain = chacha20(keys.enc, nonce, ct, 0);
+    if (toHex(sha256bytes(plain)) !== pkg.fp) {
       throw new Error('DECRYPT_FAILED');
     }
     return JSON.parse(utf8Decode(plain));
@@ -280,7 +328,8 @@
 
 
   /* 章节级加解密：同一本书同一订单，每章独立密钥（混入章节号），
-     这样泄露一章不会连累整本，也便于单章补发。 */
+     baseKey 本身已混入该章解锁码。v2 载荷 = 0x02||nonce||ct||mac32，
+     旧格式（无版本字节、无 MAC）直接拒绝。 */
   function chapterKey(baseKey, chapter) {
     var tag = utf8Bytes('|chapter|' + String(chapter));
     return sha256bytes(concatBytes(baseKey, tag)).slice(0, 32);
@@ -291,13 +340,19 @@
   }
 
   function decryptChapter(b64, baseKey, chapter) {
-    if (!b64) return '';
+    if (!b64) throw new Error('BAD_CHAPTER_PAYLOAD');
     var raw = b64ToBytes(b64);
-    if (raw.length < 12) throw new Error('BAD_CHAPTER_PAYLOAD');
-    var nonce = raw.slice(0, 12);
-    var ct = raw.slice(12);
-    var plain = chacha20(chapterKey(baseKey, chapter), nonce, ct, 0);
-    return utf8Decode(plain);
+    if (raw.length < 1 + 12 + 32 || raw[0] !== 2) {
+      throw new Error('LEGACY_CHAPTER_PAYLOAD');
+    }
+    var nonce = raw.slice(1, 13);
+    var ct = raw.slice(13, raw.length - 32);
+    var mac = raw.slice(raw.length - 32);
+    var keys = splitKeys(chapterKey(baseKey, chapter), 'chapter');
+    var head = utf8Bytes('ebook-drm-v2|chapter|' + String(chapter) + '|');
+    var wantMac = hmacSha256(keys.mac, concatBytes(concatBytes(head, nonce), ct));
+    if (!constTimeEqual(wantMac, mac)) throw new Error('DECRYPT_FAILED');
+    return utf8Decode(chacha20(keys.enc, nonce, ct, 0));
   }
 
   var EbookDRM = {
@@ -307,6 +362,8 @@
     pbkdf2: pbkdf2Sha256,
     decryptPackage: decryptPackage,
     deriveKey: deriveKey,
+    normalizeUnlockCode: normalizeUnlockCode,
+    bytesToHex: toHex,
     verifyWatermark: verifyWatermark,
     decryptChapter: decryptChapter,
     chapterKey: chapterKey,
@@ -321,7 +378,7 @@
       var onError = opt.onError || function (e) { console.error(e); };
       var t0 = Date.now();
       try {
-        var data = decryptPackage(pkg);
+        var data = decryptPackage(pkg, opt.unlockCode);
         if (opt.stats) {
           opt.stats.ms = Date.now() - t0;
           opt.stats.chapters = (data.chapters || []).length;
@@ -329,9 +386,12 @@
         onReady(data);
         return true;
       } catch (e) {
-        var msg = (e && e.message) === 'DECRYPT_FAILED'
-          ? '这本电子书已绑定购买者账号，当前设备无法解密。请联系卖家重新获取。'
-          : ('打开失败：' + (e && e.message ? e.message : e));
+        var code = e && e.message;
+        var msg = (code === 'DECRYPT_FAILED' || code === 'UNLOCK_CODE_REQUIRED')
+          ? '解锁码不正确或未输入，无法打开本书。请确认卖家交付的解锁码后重试。'
+          : (code === 'LEGACY_PACKAGE'
+            ? '这是旧版加密包，已不再支持，请联系卖家重新获取新版文件。'
+            : ('打开失败：' + (code ? code : e)));
         onError(new Error(msg));
         return false;
       }

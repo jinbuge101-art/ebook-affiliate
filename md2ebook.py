@@ -255,8 +255,13 @@ def render(data, sig, title, author, cover_en="", editor="一人AI共创 · 阿�
     """渲染电子书 HTML。
 
     encrypt_ctx: None = 明文模式（内部调试/自用）；
-                 {"secret":..., "buyer":..., "order":...} = 加密模式（交付客户）。
-    加密模式下页面里只有密文，DATA 由浏览器用买家密钥解出后填充，
+                 {"secret":..., "buyer":..., "order":...,
+                  "unlock_code":...(可选)} = 加密模式（交付客户）。
+    加密模式下页面里只有密文+公开派生参数，解锁码混入 KDF 且不写入
+    HTML，读者打开时输码、浏览器验 MAC 后才解出 DATA（无码/错码
+    fail-closed，只显示锁屏）。unlock_code 不给时由
+    ebook_drm.make_unlock_code(secret, buyer, order) 确定性派生，
+    卖家凭主密钥可复算补发；CLI 会把码打印出来交付买家。
     所有阅读功能（搜索/对比/同步滚动/高亮/问书）行为完全不变。
     """
     _qr = ""
@@ -275,7 +280,11 @@ def render(data, sig, title, author, cover_en="", editor="一人AI共创 · 阿�
             sys.path.insert(0, _conv)
         import ebook_drm as _drm
         enc = _drm.BookEncryptor(encrypt_ctx["secret"])
-        pkg = enc.encrypt_for_buyer(data, encrypt_ctx["buyer"], encrypt_ctx["order"])
+        unlock_code = encrypt_ctx.get("unlock_code") or _drm.make_unlock_code(
+            encrypt_ctx["secret"], encrypt_ctx["buyer"], encrypt_ctx["order"])
+        pkg = enc.encrypt_for_buyer(data, encrypt_ctx["buyer"],
+                                    encrypt_ctx["order"],
+                                    unlock_code=unlock_code)
         _js_drm = open(os.path.join(_HERE, "converters", "ebook_drm.js"),
                        encoding="utf-8").read() if os.path.exists(
             os.path.join(_HERE, "converters", "ebook_drm.js")) else \
@@ -284,8 +293,13 @@ def render(data, sig, title, author, cover_en="", editor="一人AI共创 · 阿�
         # 关键：模板里紧跟着 `const N = DATA.chapters.length;`，
         # 所以 DATA 必须在声明处就同步解密出真实章节，不能先给空壳再覆盖，
         # 否则 N 会被算成 0，正文永远渲染不出来。
+        # 解锁码不进文件：打开时同步 prompt 输码，验 MAC 通过才有 DATA。
+        # 取消/输错都走 catch 返回空壳 + 锁屏（fail-closed），可点重试重输。
         data_expr = (
-            "(function(){try{return EbookDRM.decryptPackage(window.__ENC__);}"
+            "(function(){try{"
+            "var code=window.prompt('请输入本书解锁码（卖家交付的 20 位码）：');"
+            "if(!code){throw new Error('UNLOCK_CODE_REQUIRED');}"
+            "return EbookDRM.decryptPackage(window.__ENC__,code);}"
             "catch(e){window.__DRM_ERR__=(e&&e.message)||'unknown';"
             "return {date:" + json.dumps(title, ensure_ascii=False) + ",day:\"\",total:0,"
             "guides:[],dlDir:\"\",sponsorUrl:\"\",brand:null,chapters:[]};}})()"
@@ -309,15 +323,18 @@ def render(data, sig, title, author, cover_en="", editor="一人AI共创 · 阿�
             "var m=document.createElement('div');"
             "m.id='drm-lock';"
             "m.style.cssText='position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#faf8f4;color:#333;font:16px/1.8 sans-serif;text-align:center;padding:24px;z-index:99999';"
-            "m.innerHTML='<div><div style=\"font-size:40px;margin-bottom:12px\">\\uD83D\\uDD12</div>'+msg+'</div>';"
+            "m.innerHTML='<div><div style=\"font-size:40px;margin-bottom:12px\">\\uD83D\\uDD12</div>'+msg+"
+            "'<br><br><button onclick=\"location.reload()\" style=\"padding:8px 28px;font-size:15px;cursor:pointer\">重新输入解锁码</button></div>';"
             "document.body.appendChild(m);"
             "}"
             "function boot(){"
             "if(window.__DRM_DONE__)return;window.__DRM_DONE__=true;"
             # DATA 已在声明处同步解密，这里只做状态标记 + 失败拦截
             "if(window.__DRM_ERR__){"
-            "if(window.__DRM_ERR__==='DECRYPT_FAILED'){"
-            "fail('这本电子书已绑定购买者账号，<br>当前设备无法打开。<br><br><span style=\"font-size:13px;color:#888\">请联系卖家重新获取，或确认是从购买账号下载的。</span>');"
+            "if(window.__DRM_ERR__==='DECRYPT_FAILED'||window.__DRM_ERR__==='UNLOCK_CODE_REQUIRED'){"
+            "fail('解锁码不正确或未输入，无法打开本书。<br><br><span style=\"font-size:13px;color:#888\">请确认卖家交付的解锁码后重试；码只交付给购买者，不要转发。</span>');"
+            "}else if(window.__DRM_ERR__==='LEGACY_PACKAGE'){"
+            "fail('这是旧版加密包，已不再支持。<br><br><span style=\"font-size:13px;color:#888\">请联系卖家重新获取新版文件。</span>');"
             "}else{fail('打开失败：'+window.__DRM_ERR__);}"
             "return;"
             "}"
@@ -417,6 +434,9 @@ def main():
     ap.add_argument("--order", default="", help="订单号（加密模式必填，用于密钥派生与溯源）")
     ap.add_argument("--secret", default="",
                     help="加密主密钥；缺省读环境变量 EBOOK_DRM_SECRET")
+    ap.add_argument("--unlock-code", default="",
+                    help="整本解锁码（加密模式）；缺省由主密钥+买家+订单派生，"
+                         "生成后打印在终端，交付买家输码打开，码不写入 HTML")
     a = ap.parse_args()
 
     # 先校验参数完整性，再碰文件 —— 否则客户少填 --order 时
@@ -436,7 +456,15 @@ def main():
         if not a.order:
             sys.stderr.write("[ERROR] 加密模式必须提供 --order（订单号），否则出问题无法溯源\n")
             sys.exit(2)
-        encrypt_ctx = {"secret": _secret, "buyer": a.buyer, "order": a.order}
+        _unlock_code = (a.unlock_code or "").strip()
+        if not _unlock_code:
+            _conv = os.path.join(_HERE, "converters")
+            if _conv not in sys.path:
+                sys.path.insert(0, _conv)
+            import ebook_drm as _drm_cli
+            _unlock_code = _drm_cli.make_unlock_code(_secret, a.buyer, a.order)
+        encrypt_ctx = {"secret": _secret, "buyer": a.buyer, "order": a.order,
+                       "unlock_code": _unlock_code}
 
     try:
         md_text = open(a.input, encoding="utf-8").read()
@@ -511,6 +539,9 @@ def main():
     })
 
     print(f"[OK] 电子书已生成: {out_fn}")
+    if encrypt_ctx:
+        print(f"[OK] 本书解锁码: {encrypt_ctx['unlock_code']}"
+              "（交付买家输码打开；码不在 HTML 里，无码无法还原正文）")
     print(f"[OK] 水印: {sig}  买家: {a.buyer or '(未登记)'}")
     print(f"[OK] 章节数: {data['total']}  大小: {os.path.getsize(out_fn)//1024} KB")
     print(f"[OK] 台账: {LEDGER}")

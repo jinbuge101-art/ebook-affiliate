@@ -25,6 +25,7 @@ from ebook_affiliate import AffiliateEngine, AffiliateError
 import ebook_orders
 
 # 新增能力模块（每个都能独立自检）
+import activation_v2
 import admin_security as sec
 import admin_guard as guard
 import admin_ops as ops
@@ -112,6 +113,74 @@ def yuan_to_cents(yuan_str):
         return sign * (int(a) * 100 + int(b))
     else:
         return int(s) * 100
+
+
+def fill_order_activations(db_path, items):
+    """订单列表补激活码（P0-4 卖家侧）。
+
+    list_orders 不查 activation 列，列表原来恒显「-」；v2 在线码又不落
+    明文（orders.activation 恒空），须按 activation_v2 重派生——与确认
+    收款时发给买家的是同一个码。只给已付款未退款、且已发过 v2 码的
+    订单补码（不在列表查询时新发码）；密钥不可用时留空，不拖垮列表。
+    """
+    if not db_path or not items:
+        return
+    refs = [item.get("order_ref", "") for item in items]
+    try:
+        conn = sqlite3.connect(db_path, timeout=5)
+    except Exception:
+        return
+    try:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "orders" not in tables:
+            return
+        marks = ",".join("?" * len(refs))
+        info = {row[0]: row for row in conn.execute(
+            "SELECT order_ref, activation, status, refunded_at FROM orders "
+            f"WHERE order_ref IN ({marks})", refs)}
+        online = {}
+        issued = set()
+        if "online_orders" in tables and "activation_v2" in tables:
+            online = {row[0]: row[1] for row in conn.execute(
+                "SELECT order_ref, edition FROM online_orders "
+                f"WHERE order_ref IN ({marks})", refs)}
+            issued = {row[0] for row in conn.execute(
+                "SELECT order_ref FROM activation_v2 "
+                f"WHERE order_ref IN ({marks})", refs)}
+        pending_v2 = []
+        for item in items:
+            row = info.get(item.get("order_ref", ""))
+            if not row or row[3] or row[2] not in ("paid", "released"):
+                continue
+            if row[1]:
+                item["activation"] = row[1]
+            elif row[0] in online and row[0] in issued:
+                pending_v2.append(item)
+        if not pending_v2:
+            return
+        try:
+            key = activation_v2.load_key(os.environ.get("EBOOK_V2_KEY", ""))
+        except Exception:
+            return
+        # issue_v2 要求写事务；已发过的码重派生结果不变，不会换码。
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for item in pending_v2:
+                try:
+                    item["activation"] = activation_v2.issue_v2(
+                        conn, item["order_ref"], key,
+                        edition=online[item["order_ref"]],
+                        kid=os.environ.get("EBOOK_V2_KID", "v1"))
+                except Exception:
+                    pass
+            conn.commit()
+        except Exception:
+            conn.rollback()
+    except Exception:
+        return
+    finally:
+        conn.close()
 
 
 # ============ 数据库 ============
@@ -1458,6 +1527,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "status": o.get("status", ""),
                 "created_at": o.get("created_at", ""),
             })
+        fill_order_activations(self.orders_db_path, items)
         json_response(self, {"items": items})
 
     def handle_api_books(self):
@@ -2345,6 +2415,7 @@ input[type="range"] {
                   买家说付了款的订单。核对微信/支付宝到账后点「确认」，系统自动出书发货；没收到就点「驳回」。
                 </p>
                 <div id="pending-list" style="font-size:13px">加载中…</div>
+                <div id="confirm-result" style="font-size:13px;margin-top:12px"></div>
             </div>
 
             <div class="settings-section">
@@ -2688,21 +2759,64 @@ async function confirmPaid(ref) {
     try {
         const d = await api("/api/payqr/confirm", "POST", { order_ref: ref });
         if (d.ok) {
-            const sync = d.order_sync || {};
-            if (sync.ok) {
-                alert("已确认收款，订单已标记为已付款，可以发书了。");
-            } else if (sync.skipped_reason === "no_orders_table") {
-                alert("已确认收款。但当前库没有 orders 表，请确认订单库路径是否配对。");
-            } else if (sync.skipped_reason === "order_not_found") {
-                alert("已确认收款。但订单库里没找到这个订单号，请核对是否同一套库。");
-            } else {
-                alert("已确认收款。");
-            }
+            // 后端返回 {confirmed:{activation,...}}（admin_guard.execute_order），
+            // v2 在线码只在这里和买家交付页出现，orders.activation 恒为空。
+            // 原来读 d.order_sync（后端从不返回），卖家确认后看不到码（P0-4）。
+            const confirmed = d.confirmed || {};
+            const activation = confirmed.activation || d.activation || "";
+            showConfirmResult(ref, activation);
+            alert(activation
+                ? "已确认收款。\n订单号：" + ref + "\n激活码：" + activation +
+                  "\n买家在购买页也会自动看到这个码；如需人工发给买家，请复制待确认区下方显示的激活码。"
+                : "已确认收款，但接口未返回激活码，请到订单列表核对该订单。");
             loadPending();
+            loadOrders();
         } else {
             alert(d.error || "确认失败");
         }
     } catch(e) { alert(e.message); }
+}
+
+function showConfirmResult(ref, activation) {
+    const box = document.getElementById("confirm-result");
+    if (!box) return;
+    box.textContent = "";
+    const wrap = document.createElement("div");
+    wrap.style.cssText = "padding:12px;border:1px solid #b7e4c7;border-radius:10px;background:#f0fff4";
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.textContent = activation
+        ? "✓ 已确认收款，激活码已生成（买家购买页同步可见）"
+        : "✓ 已确认收款（未返回激活码，请到订单列表核对）";
+    wrap.appendChild(title);
+    const line = document.createElement("div");
+    line.style.cssText = "margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center";
+    const label = document.createElement("span");
+    label.textContent = "订单 " + ref + " 激活码：";
+    line.appendChild(label);
+    if (activation) {
+        const input = document.createElement("input");
+        input.readOnly = true;
+        input.value = activation;
+        input.style.cssText = "font-family:monospace;font-size:15px;font-weight:700;padding:6px 10px;min-width:180px";
+        input.addEventListener("click", () => input.select());
+        line.appendChild(input);
+        const btn = document.createElement("button");
+        btn.className = "btn-sm btn-primary";
+        btn.textContent = "复制激活码";
+        btn.addEventListener("click", async () => {
+            input.select();
+            try {
+                await navigator.clipboard.writeText(activation);
+                btn.textContent = "已复制";
+            } catch (e) {
+                if (document.execCommand) document.execCommand("copy");
+            }
+        });
+        line.appendChild(btn);
+    }
+    wrap.appendChild(line);
+    box.appendChild(wrap);
 }
 
 async function rejectPaid(ref) {

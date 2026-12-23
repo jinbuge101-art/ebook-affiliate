@@ -141,6 +141,64 @@ class CommissionWithdrawnError(AffiliateError):
     """订单关联佣金已提现，需要人工处理。"""
 
 
+class CreateOrderRateLimiter:
+    """POST /api/create-order 滑动窗口限流（进程内）。
+
+    未付款订单落库无成本门槛时，脚本可无限刷单填满订单库并污染分销统计。
+    三档同时生效：单 IP、单 buyer_id、全局。阈值可用环境变量调整
+    （EBOOK_CREATE_ORDER_IP_LIMIT / _BUYER_LIMIT / _GLOBAL_LIMIT，
+    窗口 EBOOK_CREATE_ORDER_WINDOW 秒），0 表示关闭该档。
+    多实例部署时每实例独立计数，全局档需在反代层另设。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+        self._last_prune = 0.0
+
+    @staticmethod
+    def _limit(name: str, default: int) -> int:
+        try:
+            return max(0, int(os.environ.get(name, "") or default))
+        except ValueError:
+            return default
+
+    def check(self, source_ip: str, buyer_id: str) -> int:
+        """允许返回 0；超限返回 Retry-After 秒数。"""
+        window = float(self._limit("EBOOK_CREATE_ORDER_WINDOW", 60) or 60)
+        tiers = (
+            ("ip:" + source_ip,
+             self._limit("EBOOK_CREATE_ORDER_IP_LIMIT", 10)),
+            ("buyer:" + buyer_id,
+             self._limit("EBOOK_CREATE_ORDER_BUYER_LIMIT", 5)),
+            ("global",
+             self._limit("EBOOK_CREATE_ORDER_GLOBAL_LIMIT", 300)),
+        )
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_prune > window:
+                self._last_prune = now
+                for key in [k for k, v in self._hits.items()
+                            if not v or v[-1] <= now - window]:
+                    del self._hits[key]
+            retry = 0
+            for key, limit in tiers:
+                if limit <= 0:
+                    continue
+                hits = [t for t in self._hits.get(key, [])
+                        if t > now - window]
+                self._hits[key] = hits
+                if len(hits) >= limit:
+                    retry = max(retry, int(hits[0] + window - now) + 1)
+            if retry:
+                return retry
+            for key, limit in tiers:
+                if limit > 0:
+                    self._hits.setdefault(key, []).append(now)
+            return 0
+
+
+
 def now_bj() -> datetime:
     return datetime.now(BEIJING)
 
@@ -175,6 +233,22 @@ def print_json(value: Any) -> None:
             allow_nan=False,
         )
     )
+
+
+def _drain_interval() -> int:
+    """兜底重扫间隔（秒）。非法值一律回退 60，绝不让配置错误拖垮服务。"""
+    raw = os.environ.get("EBOOK_DRAIN_INTERVAL")
+    if raw is None or not str(raw).strip():
+        return 60
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        LOG.warning("EBOOK_DRAIN_INTERVAL 非法(%r)，回退 60 秒", raw)
+        return 60
+    if not 10 <= value <= 3600:
+        LOG.warning("EBOOK_DRAIN_INTERVAL 越界(%r)，回退 60 秒", raw)
+        return 60
+    return value
 
 
 def env_int(
@@ -1076,6 +1150,8 @@ class OrderService:
     ) -> None:
         self.config = config
         self.engine_factory = engine_factory
+        # 建单限流按服务实例隔离：模块级单例会跨测试/跨配置串计数。
+        self.create_order_limiter = CreateOrderRateLimiter()
 
         if (
             Path(config.db_path).resolve()
@@ -1160,26 +1236,31 @@ class OrderService:
             ),
         )
 
-        # 分佣：与新建订单路径完全一致（bind_referral + record_conversion）。
-        # 只有真的从 unpaid 翻到 paid 才会走到这里，重复回调进不来，
-        # 所以不会重复分钱。
-        engine = self.new_engine()
-
-        bind_referral_safely(
-            engine,
-            existing["buyer_id"],
-            existing["ref_code"] or "",
+        # 分佣改成「orders 先落 + sale 事件进 outbox」（P0-4）。
+        # 旧顺序是先提交分销引擎、再回写 orders：引擎提交后 orders 回滚，
+        # 佣金已落、订单仍 unpaid，跨库永久不一致。现在同一 orders 事务里
+        # 只写一条 done=0 的 sale 事件，提交后由 drain_events 幂等消费；
+        # drain 失败只保持 done=0 等重试，绝不回滚订单。
+        sale_key = order_events.key(
+            self.config.channel or "legacy",
+            self.config.merchant or "legacy",
+            "sale",
+            existing["order_ref"],
         )
-
-        call_affiliate(
-            engine,
-            "record_conversion",
-            order_ref=existing["order_ref"],
-            buyer_id=existing["buyer_id"],
-            amount_cents=existing["amount_cents"],
-            product_id=existing["book_key"],
-            occurred_at=paid_at,
-        )
+        already = conn.execute(
+            "SELECT 1 FROM order_events WHERE order_ref=? AND kind='sale'",
+            (existing["order_ref"],),
+        ).fetchone()
+        if already is None:
+            order_events.enqueue(
+                conn,
+                sale_key,
+                existing["order_ref"],
+                "sale",
+                existing["order_ref"],
+                existing["amount_cents"],
+                unix_time(),
+            )
 
         updated = find_order(conn, existing["order_ref"])
         if updated is None:
@@ -1263,10 +1344,16 @@ class OrderService:
                                 # 退款已先到，不再发码或生成交付通知。
                                 db.execute("UPDATE order_events SET done=1 WHERE id=?", (job["id"],))
                                 continue
-                            edition = db.execute("SELECT edition FROM online_orders WHERE order_ref=?",
-                                                 (ref,)).fetchone()[0]
-                            activation_v2.issue_v2(db, ref, self.config.activation_key(),
-                                                   edition=edition, kid=self.config.key_id)
+                            # 只有「在线单且尚未写入旧版激活码」才发 v2 码。
+                            # 旧版离线单没有 online_orders 行、activation 列已填，
+                            # 硬发 issue_v2 会因前置条件不满足而永远重试。
+                            if not order["activation"]:
+                                online = db.execute(
+                                    "SELECT edition FROM online_orders WHERE order_ref=?",
+                                    (ref,)).fetchone()
+                                if online is not None:
+                                    activation_v2.issue_v2(db, ref, self.config.activation_key(),
+                                                           edition=online[0], kid=self.config.key_id)
                         else:
                             call_affiliate(engine, "apply_refund", ref, job["business_key"],
                                            job["amount_cents"], order["currency"])
@@ -1293,130 +1380,143 @@ class OrderService:
         if raw_payload is None:
             raw_payload = json_text(payload)
 
-        with write_db(self.config.db_path) as conn:
-            existing = find_order(conn, data.order_ref)
+        pending: list[str] = []
+        try:
+            with write_db(self.config.db_path) as conn:
+                existing = find_order(conn, data.order_ref)
 
-            if existing is not None:
-                # 同一个支付单号只能属于同一个买家、商品和金额。
-                # 不允许用冲突的回调读取另一笔订单的激活码。
-                if (
-                    existing["buyer_id"] != data.buyer_id
-                    or existing["book_key"] != data.book_key
-                    or existing["amount_cents"] != data.amount_cents
-                ):
-                    raise APIError(409, "order_conflict")
+                if existing is not None:
+                    # 同一个支付单号只能属于同一个买家、商品和金额。
+                    # 不允许用冲突的回调读取另一笔订单的激活码。
+                    if (
+                        existing["buyer_id"] != data.buyer_id
+                        or existing["book_key"] != data.book_key
+                        or existing["amount_cents"] != data.amount_cents
+                    ):
+                        raise APIError(409, "order_conflict")
 
-                # 买家先点「立即购买」建了单（status=unpaid），随后才付款回调。
-                # 老代码在这里直接 return 旧行，结果：付了钱，订单还是 unpaid，
-                # activation 是空字符串，买家永远拿不到书（实测 order_ref
-                # ORD20261222D475460C：status=unpaid、activation=""）。
-                #
-                # 现在：已存在但还没付的订单，走「补发」——生成激活码并翻成 paid。
-                # 已 paid 的订单保持幂等，重复回调不会重复发码。
-                if existing["status"] == "unpaid":
-                    return self._settle_existing_order(
-                        conn, existing, data, raw_payload
-                    )
+                    # 买家先点「立即购买」建了单（status=unpaid），随后才付款回调。
+                    # 老代码在这里直接 return 旧行，结果：付了钱，订单还是 unpaid，
+                    # activation 是空字符串，买家永远拿不到书（实测 order_ref
+                    # ORD20261222D475460C：status=unpaid、activation=""）。
+                    #
+                    # 现在：已存在但还没付的订单，走「补发」——生成激活码并翻成 paid。
+                    # 已 paid 的订单保持幂等，重复回调不会重复发码。
+                    if existing["status"] == "unpaid":
+                        response = self._settle_existing_order(
+                            conn, existing, data, raw_payload
+                        )
+                        pending.append(data.order_ref)
+                        return response
 
-                return self.order_response(existing)
+                    return self.order_response(existing)
 
-            self.validate_product(
-                data.book_key,
-                data.amount_cents,
-            )
-
-            created_at = now_text()
-
-            # 激活码绑定用哪个标识（2026-12-21 修 · 致命）：
-            # 出书端 commercialize.py --buyer 的语义是「买家标识」，卖家实际填的
-            # 通常是买家姓名/邮箱。而这里原来硬用 buyer_id，于是「卖家按姓名出书 +
-            # 订单按 ID 发码」= 买家付钱后拿到的码打不开书（实测两码不同：
-            # 40CECEFB9349 vs 5AD42B9A1107）。
-            # 现在：回调带非空 buyer_name 时按 buyer_name 绑定，与出书端对齐；
-            # buyer_name 为空时退回 buyer_id（老行为不变）。
-            # 已发出的老码不受影响：HTML 里的 expected 是出书时算的那个值。
-            # 绑定标识的选择（2026-12-21 二次修正）：
-            # 第一版改成「buyer_name 优先」，结果把「按 buyer_id 打包的书」弄坏了
-            # （final_unlock 实测 8/10，书里 expected 是 buyer_id 的码，回调给的是姓名码）。
-            # 根因是订单侧在猜「卖家打包时用了哪个字段」，而这件事订单侧无从知道。
-            #
-            # 正确做法：书才是唯一权威。激活码以「书里实际写死的那个」为准，
-            # 从已交付的 HTML 里读；读不到（书不在本地/未打包）才退回算法计算。
-            act_bind = (data.buyer_name or "").strip() or data.buyer_id
-
-            activation = self._activation_from_book(data.book_key) or make_activation(
-                act_bind,
-                data.book_key,
-                self.config.act_secret,
-            )
-
-            stat_sig = make_stat_signature(
-                act_bind,
-                data.book_key,
-                self.config.act_secret,
-                self.config.stat_json,
-            )
-
-            order_id = uuid.uuid4().hex
-
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    id, order_ref, buyer_id, buyer_name,
-                    book_key, amount_cents, currency,
-                    ref_code, activation, stat_sig,
-                    status, paid_at, raw_payload, created_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                """,
-                (
-                    order_id,
-                    data.order_ref,
-                    data.buyer_id,
-                    data.buyer_name,
+                self.validate_product(
                     data.book_key,
                     data.amount_cents,
-                    "CNY",
+                )
+
+                created_at = now_text()
+
+                # 激活码绑定用哪个标识（2026-12-21 修 · 致命）：
+                # 出书端 commercialize.py --buyer 的语义是「买家标识」，卖家实际填的
+                # 通常是买家姓名/邮箱。而这里原来硬用 buyer_id，于是「卖家按姓名出书 +
+                # 订单按 ID 发码」= 买家付钱后拿到的码打不开书（实测两码不同：
+                # 40CECEFB9349 vs 5AD42B9A1107）。
+                # 现在：回调带非空 buyer_name 时按 buyer_name 绑定，与出书端对齐；
+                # buyer_name 为空时退回 buyer_id（老行为不变）。
+                # 已发出的老码不受影响：HTML 里的 expected 是出书时算的那个值。
+                # 绑定标识的选择（2026-12-21 二次修正）：
+                # 第一版改成「buyer_name 优先」，结果把「按 buyer_id 打包的书」弄坏了
+                # （final_unlock 实测 8/10，书里 expected 是 buyer_id 的码，回调给的是姓名码）。
+                # 根因是订单侧在猜「卖家打包时用了哪个字段」，而这件事订单侧无从知道。
+                #
+                # 正确做法：书才是唯一权威。激活码以「书里实际写死的那个」为准，
+                # 从已交付的 HTML 里读；读不到（书不在本地/未打包）才退回算法计算。
+                act_bind = (data.buyer_name or "").strip() or data.buyer_id
+
+                activation = self._activation_from_book(data.book_key) or make_activation(
+                    act_bind,
+                    data.book_key,
+                    self.config.act_secret,
+                )
+
+                stat_sig = make_stat_signature(
+                    act_bind,
+                    data.book_key,
+                    self.config.act_secret,
+                    self.config.stat_json,
+                )
+
+                order_id = uuid.uuid4().hex
+
+                conn.execute(
+                    """
+                    INSERT INTO orders (
+                        id, order_ref, buyer_id, buyer_name,
+                        book_key, amount_cents, currency,
+                        ref_code, activation, stat_sig,
+                        status, paid_at, raw_payload, created_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        order_id,
+                        data.order_ref,
+                        data.buyer_id,
+                        data.buyer_name,
+                        data.book_key,
+                        data.amount_cents,
+                        "CNY",
+                        data.ref_code,
+                        activation,
+                        stat_sig,
+                        "paid",
+                        created_at,
+                        raw_payload,
+                        created_at,
+                    ),
+                )
+
+                engine = self.new_engine()
+
+                bind_referral_safely(
+                    engine,
+                    data.buyer_id,
                     data.ref_code,
-                    activation,
-                    stat_sig,
-                    "paid",
-                    created_at,
-                    raw_payload,
-                    created_at,
-                ),
-            )
+                )
 
-            engine = self.new_engine()
+                # 即使本次没有 ref，也要记录 conversion：
+                # 买家可能在此前已经绑定过推荐关系。
+                call_affiliate(
+                    engine,
+                    "record_conversion",
+                    order_ref=data.order_ref,
+                    buyer_id=data.buyer_id,
+                    amount_cents=data.amount_cents,
+                    product_id=data.book_key,
+                    occurred_at=created_at,
+                )
 
-            bind_referral_safely(
-                engine,
-                data.buyer_id,
-                data.ref_code,
-            )
-
-            # 即使本次没有 ref，也要记录 conversion：
-            # 买家可能在此前已经绑定过推荐关系。
-            call_affiliate(
-                engine,
-                "record_conversion",
-                order_ref=data.order_ref,
-                buyer_id=data.buyer_id,
-                amount_cents=data.amount_cents,
-                product_id=data.book_key,
-                occurred_at=created_at,
-            )
-
-            return {
-                "ok": True,
-                "order_ref": data.order_ref,
-                "activation": activation,
-                "book_key": data.book_key,
-                "download_url": self.make_download_url(
-                    data.order_ref
-                ),
-            }
+                return {
+                    "ok": True,
+                    "order_ref": data.order_ref,
+                    "activation": activation,
+                    "book_key": data.book_key,
+                    "download_url": self.make_download_url(
+                        data.order_ref
+                    ),
+                }
+        finally:
+            # 事务（含提交）结束后才消费跨库待办：彻底消除「引擎先提交、
+            # orders 后回滚」的跨库不一致（P0-4）。失败只记日志，事件
+            # 保持 done=0，交给 serve 兜底线程或 drain 子命令重试。
+            for ref in pending:
+                try:
+                    self.drain_events(ref)
+                except Exception:  # noqa: BLE001
+                    LOG.exception("支付回调后补跑跨库待办失败，保留 done=0 待重试：%s", ref)
 
     def refund_callback(
         self,
@@ -1643,10 +1743,44 @@ class OrderService:
         *,
         current_time: datetime | None = None,
     ) -> dict[str, Any]:
+        """释放超过观察期的佣金。观察期取 env 与后台 settings 的较长者，
+        并与 settle_daemon 共用一把锁，避免两侧各按不同观察期互相拆台。"""
+        import settle_daemon as settle_mod
+
+        try:
+            with settle_mod.settle_lock(self.config.db_path):
+                return self._settle_locked(current_time=current_time)
+        except settle_mod.SettleLocked:
+            LOG.info("另一个结算进程正在运行，本轮跳过")
+            return {
+                "ok": True,
+                "skipped_reason": "settle_locked",
+                "cutoff": None,
+                "hold_days": None,
+                "scanned": 0,
+                "released": 0,
+                "skipped": 0,
+                "failed": 0,
+                "failures": [],
+            }
+
+    def _settle_locked(
+        self,
+        *,
+        current_time: datetime | None = None,
+    ) -> dict[str, Any]:
+        import settle_daemon as settle_mod
+
         current_time = current_time or now_bj()
 
+        # 两套来源（env EBOOK_HOLD_DAYS / 后台 settings.hold_days）只能取更长者：
+        # 观察期被调短等于退款窗口被压缩。
+        hold_days, hold_source = settle_mod.effective_hold_days(
+            self.config.settings_db_path, self.config.hold_days
+        )
+
         cutoff = format_time(
-            current_time - timedelta(days=self.config.hold_days)
+            current_time - timedelta(days=hold_days)
         )
 
         with read_db(self.config.db_path) as conn:
@@ -1727,7 +1861,8 @@ class OrderService:
         return {
             "ok": not failures,
             "cutoff": cutoff,
-            "hold_days": self.config.hold_days,
+            "hold_days": hold_days,
+            "hold_source": hold_source,
             "scanned": len(rows),
             "released": released,
             "skipped": skipped,
@@ -1810,8 +1945,10 @@ class OrderService:
   <div class="payrow">
     <input id="payref" type="text" maxlength="64" placeholder="订单号（点上面按钮自动生成）">
     <button type="button" id="claimpay">我已付款</button>
+    <button type="button" id="checkdelivery">查询交付</button>
   </div>
   <div id="paymsg" class="paymsg"></div>
+  <div id="deliverybox" class="deliverybox"></div>
 </div>
 <style>
 .paybox {{ margin-top: 22px; padding: 18px; border: 1px dashed #c9d6ee;
@@ -1834,6 +1971,9 @@ class OrderService:
              font-weight: 700; letter-spacing: .5px; margin-top: 8px;
              color: #1c4ed8; word-break: break-all; }}
 #mkorder {{ width: 100%; }}
+.deliverybox {{ margin-top: 12px; font-size: 13px; line-height: 1.7; }}
+.deliverybox input {{ font-family: ui-monospace, Consolas, monospace; font-size: 16px; font-weight: 700; letter-spacing: 1px; margin: 8px 0; }}
+.deliverybox a {{ display: inline-block; margin-top: 8px; font-weight: 700; }}
 </style>
 <script>
 (function () {{
@@ -1879,6 +2019,7 @@ class OrderService:
           }}
           document.getElementById("orderref").textContent = "订单号：" + d.order_ref;
           document.getElementById("payref").value = d.order_ref;
+          try {{ localStorage.setItem("ebook_order:" + (document.body.dataset.book || ""), d.order_ref); }} catch (e) {{}}
           mk.textContent = "已生成，可重新生成";
           mk.disabled = false;
           msg.style.color = "#2f9e44";
@@ -1891,6 +2032,98 @@ class OrderService:
         }});
       }});
     }}
+
+    // 交付查询（P0-4 买方路径）：卖家确认后本页轮询显示激活码。
+    // 凭证是下单时种下的 HttpOnly cookie，激活码不进 URL、不存本机。
+    var deliveryTimer = null;
+    function showDelivery(d, ref) {{
+      var box = document.getElementById("deliverybox");
+      if (!box) return false;
+      box.textContent = "";
+      if (d && d.activation) {{
+        var title = document.createElement("div");
+        title.textContent = "✓ 卖家已确认收款，这是你的激活码（请保存）：";
+        title.style.fontWeight = "700";
+        box.appendChild(title);
+        var input = document.createElement("input");
+        input.readOnly = true;
+        input.value = d.activation;
+        input.addEventListener("click", function () {{ input.select(); }});
+        box.appendChild(input);
+        var tip = document.createElement("div");
+        tip.textContent = "订单号：" + ref + "。去在线阅读页填订单号和激活码即可解锁付费章节。";
+        box.appendChild(tip);
+        if (d.reader_url) {{
+          var link = document.createElement("a");
+          link.href = d.reader_url;
+          link.textContent = "去在线阅读 →";
+          box.appendChild(link);
+        }}
+        return true;
+      }}
+      var state = (d && d.state) || "";
+      box.textContent = state === "pending"
+        ? "已提交付款，等待卖家确认到账；确认后本页会自动显示激活码，请保持页面打开，或稍后回来点「查询交付」。"
+        : state === "rejected"
+        ? "卖家未查到到账，已驳回" + (d.reason ? "：" + d.reason : "") + "。请核对后重新付款并提交。"
+        : state === "refunded" ? "该订单已退款，激活码已失效。"
+        : state === "paid" ? "卖家已确认，正在生成激活码，请稍等…"
+        : "尚未确认收款。付款后点「我已付款」，卖家确认后这里会显示激活码。";
+      return false;
+    }}
+    function checkDelivery(ref) {{
+      return fetch("/api/order-delivery", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ order_ref: ref }})
+      }}).then(function (r) {{ return r.json(); }}).then(function (d) {{
+        if (!d.ok) throw new Error(d.error || "查询失败");
+        return showDelivery(d, ref) || d.state === "rejected" || d.state === "refunded";
+      }});
+    }}
+    function startDeliveryPoll(ref) {{
+      if (deliveryTimer) clearInterval(deliveryTimer);
+      var tries = 0, fails = 0;
+      var stop = function () {{
+        if (deliveryTimer) clearInterval(deliveryTimer);
+        deliveryTimer = null;
+      }};
+      var tick = function () {{
+        tries++;
+        checkDelivery(ref).then(function (done) {{
+          fails = 0;
+          if (done || tries >= 120) stop();
+        }}).catch(function () {{
+          fails++;
+          if (fails === 1) {{
+            var box = document.getElementById("deliverybox");
+            if (box) box.textContent = "交付查询失败：请核对订单号，且须在下单的同一浏览器查询（交付凭证在下单浏览器里）。";
+          }}
+          if (fails >= 3 || tries >= 120) stop();
+        }});
+      }};
+      tick();
+      deliveryTimer = setInterval(tick, 5000);
+    }}
+    var checkBtn = document.getElementById("checkdelivery");
+    if (checkBtn && !checkBtn.dataset.bound) {{
+      checkBtn.dataset.bound = "1";
+      checkBtn.addEventListener("click", function () {{
+        var ref = (document.getElementById("payref").value || "").trim();
+        var msg = document.getElementById("paymsg");
+        if (!ref) {{ msg.style.color = "#e03131"; msg.textContent = "请先填订单号"; return; }}
+        startDeliveryPoll(ref);
+      }});
+    }}
+    // 回访恢复：订单号存本机（激活码不存），回来自动查一次交付状态。
+    try {{
+      var savedRef = localStorage.getItem("ebook_order:" + (document.body.dataset.book || ""));
+      if (savedRef && !document.getElementById("payref").value) {{
+        document.getElementById("payref").value = savedRef;
+        document.getElementById("orderref").textContent = "订单号：" + savedRef;
+        checkDelivery(savedRef).catch(function () {{}});
+      }}
+    }} catch (e) {{}}
 
     var btn = document.getElementById("claimpay");
     if (!btn || btn.dataset.bound) return;
@@ -1913,11 +2146,14 @@ class OrderService:
       }}).then(function (r) {{ return r.json(); }}).then(function (d) {{
         if (d.ok) {{
           msg.style.color = "#2f9e44";
-          msg.textContent = "已提交，卖家核对到账后会自动发书到你的邮箱/账号。";
+          msg.textContent = "已提交，卖家确认到账后本页会自动显示激活码。";
+          startDeliveryPoll(ref);
         }} else {{
           msg.style.color = "#e03131";
           msg.textContent = d.error || "提交失败，请稍后重试";
           btn.disabled = false;
+          // 可能卖家已确认（重复提交）：直接查交付，别让买家卡在报错上。
+          startDeliveryPoll(ref);
         }}
       }}).catch(function () {{
         msg.style.color = "#e03131";
@@ -2403,7 +2639,7 @@ class OrderHandler(BaseHTTPRequestHandler):
 
         raise APIError(404, "not_found")
 
-    def handle_create_order(self) -> None:
+    def handle_create_order(self, source_ip: str = "") -> None:
         """买家点「立即购买」→ 先建一笔待付款订单，拿到订单号再去扫码。
 
         为什么必须有这一步：收款码流程里买家要在「我已付款」里填订单号，
@@ -2420,6 +2656,12 @@ class OrderHandler(BaseHTTPRequestHandler):
         book = cfg.books.get(book_key)
         if not book or not book.edition:
             raise APIError(409, "online_edition_required", "新订单须配置在线版次")
+        retry_after = self.service.create_order_limiter.check(
+            source_ip or self.client_address[0], buyer_id)
+        if retry_after:
+            err = APIError(429, "rate_limited", "下单过于频繁，请稍后重试")
+            err.retry_after = retry_after
+            raise err
         cfg.content_key()
         if ref_code and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ref_code):
             raise APIError(400, "bad_ref", "推广码格式不对")
@@ -2469,13 +2711,73 @@ class OrderHandler(BaseHTTPRequestHandler):
             "buyer_id": buyer_id,
         })
 
+    def handle_order_delivery(self) -> None:
+        """买家交付查询（P0-4 买方路径）。
+
+        收款确认后 v2 码原来只回给卖家后台，买家无任何可见路径：
+        /api/activation 要卖家令牌，购买页提交后只说「发到邮箱」。
+        这里凭下单时种下的 owner cookie（order_owner 校验）查询：
+        未确认只回状态不回码；已付款才重派生同一激活码并给阅读入口。
+        码不进 URL、不落日志。
+        """
+        payload, _raw = self.read_json_request()
+        cfg = self.service.config
+        ref = checked_text(payload, "order_ref", max_length=64)
+        with write_db(cfg.db_path) as db:
+            self.order_owner(db, ref)
+            order = find_order(db, ref)
+            if order is None:
+                raise APIError(403, "access_denied")
+            result: dict[str, Any] = {
+                "ok": True,
+                "order_ref": ref,
+                "book_key": order["book_key"],
+                "activation": "",
+            }
+            if order["refunded_at"] or order["status"] == "refunded":
+                result["state"] = "refunded"
+            elif order["status"] in ("paid", "released"):
+                online = db.execute(
+                    "SELECT edition FROM online_orders WHERE order_ref=?",
+                    (ref,),
+                ).fetchone()
+                result["state"] = "paid"
+                if online:
+                    result["activation"] = activation_v2.issue_v2(
+                        db, ref, cfg.activation_key(),
+                        edition=online[0], kid=cfg.key_id)
+                    result["reader_url"] = "/read?" + urlencode(
+                        {"book": order["book_key"]})
+                elif order["activation"]:
+                    result["activation"] = order["activation"]
+            else:
+                claim = None
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='pay_confirm'"
+                ).fetchone():
+                    claim = db.execute(
+                        "SELECT rejected_at, reject_reason FROM pay_confirm "
+                        "WHERE order_ref=?",
+                        (ref,),
+                    ).fetchone()
+                if claim and claim[0]:
+                    result["state"] = "rejected"
+                    result["reason"] = claim[1] or ""
+                elif claim:
+                    result["state"] = "pending"
+                else:
+                    result["state"] = "unpaid"
+        self.send_json(200, result)
+
     def dispatch_post(self) -> None:
         location = urlsplit(self.path)
 
         if location.path in ("/api/redeem", "/api/chapter"):
             return self.read_online(location.path)
+        source_ip = self.client_address[0]
         if not self.service.config.offline_fixture:
-            self.reader_transport(browser=location.path in ("/api/create-order", "/api/claim-paid"))
+            source_ip = self.reader_transport(browser=location.path in ("/api/create-order", "/api/claim-paid", "/api/order-delivery"))
             if location.path == "/api/activation":
                 data, _ = self.read_json_request()
                 auth = self.headers.get_all("Authorization", [])
@@ -2484,8 +2786,12 @@ class OrderHandler(BaseHTTPRequestHandler):
                 result = self.service.query_activation(checked_text(data, "order_ref"), auth[0][7:])
                 return self.send_json(200, result)
 
+        if location.path == "/api/order-delivery":
+            self.handle_order_delivery()
+            return
+
         if location.path == "/api/create-order":
-            self.handle_create_order()
+            self.handle_create_order(source_ip)
             return
 
         if location.path == "/payment-not-configured":
@@ -2548,7 +2854,21 @@ class OrderHandler(BaseHTTPRequestHandler):
         try:
             method()
         except APIError as exc:
-            self.send_json(exc.status, exc.payload())
+            retry_after = getattr(exc, "retry_after", 0)
+            if retry_after:
+                body = json_text(exc.payload()).encode("utf-8")
+                self.send_response(exc.status)
+                self.send_header("Content-Type",
+                                 "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+            else:
+                self.send_json(exc.status, exc.payload())
         except AffiliateError:
             LOG.exception("分销服务调用失败")
             self.send_json(
@@ -4390,6 +4710,25 @@ def run_serve(
     engine.close()
     service.drain_events()
 
+    # 兜底重扫（P0-1）：只在回调里 drain 的话，进程中途崩过一次，
+    # 其它订单 done=0 的事件就永远没人处理 -> 买家付钱收不到书、佣金漏记。
+    stop_drain = threading.Event()
+
+    def drain_forever() -> None:
+        interval = _drain_interval()
+        LOG.info("订单待办兜底重扫已启动，间隔 %d 秒", interval)
+        while not stop_drain.wait(interval):
+            try:
+                done = service.drain_events()
+                if done:
+                    LOG.info("兜底重扫补齐 %d 条订单待办", done)
+            except Exception:  # noqa: BLE001 兜底线程不能死
+                LOG.exception("订单待办兜底重扫失败，下一轮重试")
+
+    drainer = threading.Thread(target=drain_forever, name="order-drain",
+                               daemon=True)
+    drainer.start()
+
     if not config.payment_url:
         LOG.warning(
             "未设置 EBOOK_PAYMENT_URL，落地页提交将返回 "
@@ -4417,6 +4756,9 @@ def run_serve(
             server.serve_forever()
         except KeyboardInterrupt:
             LOG.info("收到停止信号，正在关闭 HTTP 服务")
+        finally:
+            stop_drain.set()
+            drainer.join(2)
 
     return 0
 

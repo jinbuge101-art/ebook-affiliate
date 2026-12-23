@@ -1,63 +1,53 @@
 # ebook-studio · docker compose 一键起
 #
-#   cp .env.example .env      # 先改掉里面的密码和密钥
 #   docker compose up -d
-#   open http://localhost:8902
+#   open https://127.0.0.1:8902     # 首次自签证书警告点继续
+#   # 登录密码 + TOTP 绑定文件在数据卷里：
+#   docker compose exec app sh -c 'grep ADMIN_PASSWORD /data/.env; cat /data/secrets/totp-enroll.txt'
 #
-# 两个服务分开跑，是因为它们的暴露面不同：
-#   后台 8902 只给你自己用（建议再加一层反代 + 域名 + HTTPS）
-#   订单 8901 要给买家访问（必须能被公网/局域网打开）
-# 合在一个容器里会把后台也顶到公网，风险更大。
+# 安全默认（P0-3/P0-5 修复后）：
+#   · 单容器跑 start.py：8902/8901 是 TLS 反代，后台/订单后端只绑容器回环；
+#   · 两个端口默认只发布到宿主机 127.0.0.1，后台绝不裸暴露全网卡；
+#   · 公网访问请在宿主机套 Caddy/nginx（真证书）反代到 127.0.0.1:8901/8902，
+#     并设 ADMIN_ORIGIN / EBOOK_READER_ORIGIN 为你的 https 域名（见 .env.example）；
+#   · 实在要直连订单口：EBOOK_ORDERS_BIND=0.0.0.0 docker compose up -d
+#     （买家会看到自签证书警告，不推荐；后台口没有这个开关，别改）；
+#   · .env 可选：不提供时 start.py 在 /data/.env 自动生成并随卷持久化；
+#     提供时只放你改过的项，密钥留空也会自动生成；
+#   · 备份独立卷 ebook-backups，与数据卷分开。
 
 services:
-  admin:
+  app:
     build: .
-    container_name: ebook-admin
+    container_name: ebook-studio
     restart: unless-stopped
-    command: >
-      python -X utf8 converters/admin_console.py
-      --host 0.0.0.0 --port 8902
-      --aff-db /data/aff.db
-      --orders-db /data/orders.db
-      --settings-db /data/admin_settings.db
-      --backup-dir /data/backups
+    command: ["python", "-X", "utf8", "start.py", "--no-browser", "--host", "0.0.0.0"]
     ports:
-      - "8902:8902"
+      # 后台：只绑宿主机回环，公网经宿主机反代 + 防火墙
+      - "127.0.0.1:8902:8902"
+      # 订单：默认同样只绑回环；直连公网须显式改 EBOOK_ORDERS_BIND
+      - "${EBOOK_ORDERS_BIND:-127.0.0.1}:8901:8901"
     volumes:
       - ebook-data:/data
+      - ebook-backups:/backups
     env_file:
-      - .env
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8902/api/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
-
-  orders:
-    build: .
-    container_name: ebook-orders
-    restart: unless-stopped
-    command: >
-      python -X utf8 converters/ebook_orders.py
-      --db /data/orders.db serve --host 0.0.0.0 --port 8901
-    ports:
-      - "8901:8901"
-    volumes:
-      - ebook-data:/data
-    env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      EBOOK_AFF_DB: /data/aff.db
-      EBOOK_BOOKS_FILE: /data/books.json
-      EBOOK_BOOK_DIR: /data/books
-      EBOOK_SETTINGS_DB: /data/admin_settings.db
+      EBOOK_DATA_DIR: /data
+      EBOOK_ENV_FILE: /data/.env
+      EBOOK_BACKUP_DIR: /backups
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8901/health"]
+      test: ["CMD", "curl", "-kfsS", "https://127.0.0.1:8902/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   ebook-data:
+  ebook-backups:

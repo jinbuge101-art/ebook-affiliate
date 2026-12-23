@@ -10,7 +10,7 @@ import re
 import secrets
 
 import activation_v2
-from commercialize import split_chapters
+from commercialize import _extract_data, _is_encrypted_book, split_chapters
 
 
 def _encode(value):
@@ -33,23 +33,107 @@ def _open(key, encoded, aad):
         raise ValueError("章节校验失败") from None
 
 
+def _render_data_chapters(source):
+    """md2ebook 产物：正文在 const DATA 的 chapters[].notes[].content 里，
+    DOM 里的 h1/h2 全是「目录/搜索/关注」等 UI 面板标题（JS 运行时才渲染正文）。
+    按 split_chapters 切 DOM 只会切出 UI 碎片、切不到一章正文（P0-2），
+    所以这里从 _extract_data 取真实章节逐章渲染成 HTML 片段。
+
+    返回 [章节HTML, ...]；源文件不是 md2ebook 产物（无 DATA）时返回 None，
+    交回 build() 走普通 HTML 的标题切割。DATA 在但读不出/结构不对一律
+    fail-closed 抛错，绝不退回 UI 碎片切割静默产出错书。
+    """
+    data = _extract_data(source)
+    if data is None:
+        # _extract_data 对带 __ENC__/decryptPackage 的书一律返回 None，
+        # 但商业版（章节锁）DATA 仍是明文、只是锁定章被 scrub 成占位。
+        # 直解析一次 JSON 字面量，让下面的 locked 检查给出准确报错；
+        # 全本加密书的 DATA 是解密表达式，没有 JSON 字面量可解析。
+        match = re.search(r"const\s+DATA\s*=\s*(?=\{)", source)
+        if match:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(source[match.end():])
+            except json.JSONDecodeError:
+                data = None
+        if data is None:
+            if _is_encrypted_book(source):
+                raise ValueError("这是全本加密书，正文在密文里，无法生成在线版；请用未加密的明文书")
+            if re.search(r"const\s+DATA\s*=", source):
+                raise ValueError("DATA 数据块解析失败，无法生成在线版（不是完整的 md2ebook 产物？）")
+            return None
+    chapters = data.get("chapters")
+    if not isinstance(chapters, list) or not chapters:
+        raise ValueError("DATA 里没有任何章节，无法生成在线版")
+    rendered = []
+    for index, chapter in enumerate(chapters, start=1):
+        if not isinstance(chapter, dict):
+            raise ValueError(f"第 {index} 章结构损坏，无法生成在线版")
+        # access 按数组顺序逐章对应；gi 与顺序不一致时 free/paid 会错位
+        # （付费章可能被标成免费），宁可停机让卖家核对，也不猜。
+        gi = chapter.get("gi")
+        if gi is not None and gi != "":
+            try:
+                gi_number = int(gi)
+            except (TypeError, ValueError):
+                raise ValueError(f"第 {index} 章章号 gi={gi!r} 不是整数") from None
+            if gi_number != index:
+                raise ValueError(
+                    f"章节顺序与章号不一致：第 {index} 条的 gi={gi_number}，"
+                    "逐章权限会错位，请先核对源文件")
+        if chapter.get("locked"):
+            raise ValueError(
+                f"第 {index} 章已被商业化切割锁定，正文不在源文件里；"
+                "请用未切割的明文书生成在线版")
+        notes = chapter.get("notes")
+        if not isinstance(notes, list) or not notes:
+            raise ValueError(f"第 {index} 章没有正文（notes 为空）")
+        parts = []
+        for note in notes:
+            if not isinstance(note, dict) or not isinstance(note.get("content"), str):
+                raise ValueError(f"第 {index} 章正文结构损坏")
+            if "__ebook-locked" in note["content"]:
+                raise ValueError(
+                    f"第 {index} 章正文已被替换成付费占位；请用未切割的明文书生成在线版")
+            when = note.get("time")
+            if isinstance(when, str) and when.strip():
+                label = when.strip() + (" · 补卡" if note.get("makeup") else "")
+                parts.append(f'<div class="t">{html.escape(label)}</div>')
+            parts.append(note["content"])
+        body = "\n".join(parts)
+        if not re.sub(r"<[^>]+>", "", body).strip():
+            raise ValueError(f"第 {index} 章正文为空，拒绝生成空章")
+        name = chapter.get("name")
+        title = name.strip() if isinstance(name, str) and name.strip() else f"第 {index} 章"
+        rendered.append(f"<h1>{html.escape(title)}</h1>\n{body}")
+    return rendered
+
+
 def build(source, book, edition, access, key):
-    """仅采集正文标题及其后的章节，插图须预先内联。逐项显式指定权限。"""
-    ends = list(re.finditer(r"</body\s*>", source, re.I))
-    if not ends:
-        raise ValueError("缺少正文结束标记")
-    source = source[:ends[-1].start()]
-    chapters = split_chapters(source)
-    if (not book or not edition or not chapters or len(chapters) != len(access)
+    """逐章密封正文，插图须预先内联。逐项显式指定权限。
+
+    md2ebook 产物从 DATA 渲染真实章节（见 _render_data_chapters）；
+    普通 HTML（无 DATA）才按正文 h1/h2 切割。
+    """
+    rendered = _render_data_chapters(source)
+    if rendered is None:
+        ends = list(re.finditer(r"</body\s*>", source, re.I))
+        if not ends:
+            raise ValueError("缺少正文结束标记")
+        source = source[:ends[-1].start()]
+        rendered = [source[start:end]
+                    for _, _, start, end in split_chapters(source)]
+    if (not book or not edition or not rendered or len(rendered) != len(access)
             or set(access) - {"free", "paid"}):
-        raise ValueError("请逐章指定 free 或 paid")
+        raise ValueError(
+            f"请逐章指定 free 或 paid（本书共 {len(rendered)} 章，"
+            f"收到 {len(access)} 项权限）")
     items = []
-    for index, _, start, end in chapters:
+    for index, chapter_html in enumerate(rendered, start=1):
         mode = access[index-1]
-        aad = _encode(["ebook-v2", book, edition, len(chapters), index, mode])
+        aad = _encode(["ebook-v2", book, edition, len(rendered), index, mode])
         chapter_key = secrets.token_bytes(32)
         items.append([mode, _seal(key, chapter_key, b"key:" + aad),
-                      _seal(chapter_key, source[start:end].encode(), b"html:" + aad)])
+                      _seal(chapter_key, chapter_html.encode(), b"html:" + aad)])
     return _encode(items)
 
 
@@ -118,6 +202,8 @@ async function read(number,code){
 el('unlock').onsubmit=e=>{e.preventDefault();read(n,el('code').value)};
 el('next').onclick=()=>read(n+1);el('prev').onclick=()=>read(Math.max(1,n-1));
 el('close').onclick=()=>{clearPage();el('order').value='';};
+try{const saved=localStorage.getItem('ebook_order:'+document.body.dataset.book);
+if(saved&&!el('order').value)el('order').value=saved;}catch(e){}
 window.addEventListener('pagehide',clearPage);read(1);
 </script></body></html>""" % (html.escape(book, quote=True), html.escape(title))
 

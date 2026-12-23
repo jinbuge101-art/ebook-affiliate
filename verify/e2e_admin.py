@@ -26,7 +26,11 @@ ORD = os.path.join(WORK, "orders.db")
 
 ENV = dict(os.environ)
 ENV.update({"ADMIN_PASSWORD": PW, "PYTHONPATH": "", "EBOOK_PAY_SECRET": "p",
-            "EBOOK_ACT_SECRET": "a", "EBOOK_ORDER_TOKEN": "t"})
+            "EBOOK_ACT_SECRET": "a", "EBOOK_ORDER_TOKEN": "t",
+            # 后台控制台拒绝「无 TLS 且无受控回环代理」启动（安全设计，不放宽）。
+            # 验收脚本是本机 127.0.0.1 直连，把回环登记为受信代理即可：
+            # 生产语义不变，本机也能真起服务。
+            "EBOOK_TRUSTED_PROXIES": "127.0.0.1"})
 
 R = {}
 
@@ -115,6 +119,13 @@ R["1_服务启动"] = (ready, "ok" if ready else "失败")
 token = ""
 try:
     if not ready:
+        # 服务端 stderr 被 PIPE 接走了，必须显式打出来；
+        # 否则「起不来」会变成一个零输出的 exit 1，等于静默失败。
+        print("[ABORT] 后台服务未启动，服务端输出：", flush=True)
+        try:
+            print((proc.stdout.read() or "")[:2000], flush=True)
+        except Exception:
+            pass
         raise SystemExit(1)
 
     # 未登录访问 API 应 401

@@ -290,19 +290,32 @@ def execute_order(engine, conn, path, body):
         if order["status"] not in ("paid", "released"):
             raise Denied("仅可对已付订单登记全额退款", 409)
         refund_key = "admin:" + ref
-        if (conn.execute("""SELECT 1 FROM book_orders.sqlite_master
+        online_order = bool(
+            conn.execute("""SELECT 1 FROM book_orders.sqlite_master
                             WHERE type='table' AND name='online_orders'""").fetchone()
-                and conn.execute("SELECT 1 FROM book_orders.online_orders WHERE order_ref=?", (ref,)).fetchone()):
+            and conn.execute("SELECT 1 FROM book_orders.online_orders WHERE order_ref=?",
+                             (ref,)).fetchone())
+        if online_order:
             try:
-                refund_key = order_events.manual_refund(conn, ref, order["amount_cents"])
+                # 本体已在同一事务里改单(status=refunded) + 废码
+                # (activation_v2.revoke_order) + 退款事件入队(done=0)。
+                refund_key = order_events.manual_refund(
+                    conn, ref, order["amount_cents"], reason="admin:" + ref)
             except order_events.Rejected:
                 raise Denied("非人工确认的在线订单须走验签退款回调") from None
         refund = engine.apply_refund.__wrapped__(engine, ref, refund_key,
                                                 order["amount_cents"], order["currency"])
         if refund["status"] != "void":
             raise Denied("须人工核对退款", 409)
-        conn.execute("""UPDATE book_orders.orders SET status='refunded',refunded_at=?
-                        WHERE order_ref=?""", (ebook_orders.now_text(), ref))
+        if online_order:
+            # 退款已在同一事务里落到分销引擎，收据可以立即完结；
+            # 只有走 outbox 的路径才留 done=0 交给 drain 兜底。
+            order_events.complete(conn, refund_key)
+        if not online_order:
+            # 只有旧版支付通道订单才走这里；在线单的改单已在
+            # manual_refund 内完成，不能再拿旧时间戳覆盖。
+            conn.execute("""UPDATE book_orders.orders SET status='refunded',refunded_at=?
+                            WHERE order_ref=?""", (ebook_orders.now_text(), ref))
         return {"ok": True, "order_ref": ref, "status": "refunded"}
     elif action == "reject":
         conn.execute("""UPDATE book_orders.pay_confirm SET rejected_at=?, reject_reason=?, reviewer='admin'

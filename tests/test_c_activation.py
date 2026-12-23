@@ -62,6 +62,10 @@ class ActivationTests(unittest.TestCase):
         with orders.write_db(self.path) as db:
             return av.issue_v2(db, ref, self.key, edition=EDITION, **kwargs)
 
+    def revoke(self, ref="O", **kwargs):
+        with orders.write_db(self.path) as db:
+            return av.revoke_order(db, ref, **kwargs)
+
     def test_bound_reissue_and_grant(self):
         code = self.issue()
         fields = ["activation/v2", "v1", BUYER, BOOK, EDITION, "O", "1"]
@@ -92,6 +96,30 @@ class ActivationTests(unittest.TestCase):
             self.assertFalse(av.granted(db, BUYER, "O", BOOK, EDITION))
         self.assertEqual(redeem(self.path, self.key, code), 403)
         self.assertEqual(redeem(self.path, self.key, replacement), 200)
+
+    def test_revoke_invalidates_issued_code(self):
+        code = self.issue()
+        # 先证明这枚码本来有效；撤销的意义就是让“原本能用的码”失效。
+        self.assertEqual(redeem(self.path, self.key, code), 200)
+        self.assertTrue(self.revoke(reason="买家退款"))
+        # 已撤销后旧码必须 fail-closed 为 403（不是 200、也不是 429）。
+        self.assertEqual(redeem(self.path, self.key, code), 403)
+        with orders.read_db(self.path) as db:
+            self.assertFalse(av.granted(db, BUYER, "O", BOOK, EDITION))
+
+    def test_revoke_is_idempotent(self):
+        self.issue()
+        self.assertTrue(self.revoke())
+        # 第二次撤销不再做新动作：返回 False，且不抛异常、不重复写。
+        self.assertFalse(self.revoke())
+        self.assertFalse(self.revoke(reason="重复回调"))
+
+    def test_revoke_other_order_keeps_untouched_order_redeemable(self):
+        revoked_code, kept_code = self.issue("O"), self.issue("O2")
+        self.assertTrue(self.revoke("O"))
+        # 撤销 O 不能波及 O2：后者仍在 paid 且未撤销，应正常兑换 200。
+        self.assertEqual(redeem(self.path, self.key, kept_code, ref="O2"), 200)
+        self.assertEqual(redeem(self.path, self.key, revoked_code, ref="O"), 403)
 
     def test_d02_cross_order_concurrent_failures_restart_and_expiry(self):
         ctx = multiprocessing.get_context("spawn")

@@ -27,6 +27,7 @@
 """
 
 import argparse
+import base64
 import hashlib
 import hmac
 import html as html_lib
@@ -981,7 +982,7 @@ html.__ebook-gated body > *:not(#__gate) * {
     var __ACT = @@ACT@@;
     var __ACT_ALIAS = @@ACT_ALIAS@@;
     var __LOCKED = @@LOCKED@@;
-    var __CHAPTER_CODES = @@CHAPTER_CODES@@;
+    var __CHAPTER_VERIFIERS = @@CHAPTER_VERIFIERS@@;
     var __WEBHOOK = @@WEBHOOK@@;
     var __BUYER = @@BUYER@@;
     var __BOOK = @@BOOK@@;
@@ -992,25 +993,50 @@ html.__ebook-gated body > *:not(#__gate) * {
     var __HAS_CIPHER = @@HAS_CIPHER@@;
     var __CHAPTER_CIPHER = @@CHAPTER_CIPHER@@;
 
-    // 真切割模式下，正文不在 DOM 里，必须用密钥现解。
-    // 密钥派生参数由 __ENC__ 包提供（与 md2ebook --encrypt 同一套）。
-    function __decryptChapterBody(number) {
+    // 真切割模式下，正文不在 DOM 里，必须用本章解锁码现解。
+    // __ENC__ 里只有公开派生参数（每章 salt/ctx/iter/buyer/order），
+    // 解锁码混入 PBKDF2 且不写入本文件；无码/错码在 MAC 处失败。
+    // 章节码本身也不再内嵌（旧版 __CHAPTER_CODES 明文，Ctrl+U 即得）。
+    function __decryptChapterBody(number, code) {
         var payload = __CHAPTER_CIPHER[String(number)];
-        if (!payload) { return ''; }
-        if (!window.__ENC__ || !window.EbookDRM) {
+        if (!payload) { throw new Error('DECRYPT_FAILED'); }
+        if (!window.__ENC__ || !window.EbookDRM || !code) {
             throw new Error('DECRYPT_FAILED');
         }
         var pkg = window.__ENC__;
-        var salt = window.EbookDRM.b64ToBytes(pkg.salt);
+        if (pkg.v !== 2 || !pkg.chapters || !pkg.chapters[String(number)]) {
+            throw new Error('DECRYPT_FAILED');
+        }
+        var meta = pkg.chapters[String(number)];
+        var salt = window.EbookDRM.b64ToBytes(meta.salt);
         var iter = parseInt(pkg.iter, 10) || 50000;
-        var baseKey = window.EbookDRM.deriveKey(pkg.buyer, pkg.order, pkg.fp, salt, iter);
+        var baseKey = window.EbookDRM.deriveKey(
+            pkg.buyer, pkg.order, meta.ctx, salt, iter, code);
         return window.EbookDRM.decryptChapter(payload, baseKey, number);
     }
 
-    function __restoreChapterBody(number) {
+    function __verifyChapterCode(number, code) {
+        // 遮罩模式校验：只比 PBKDF2 哈希，文件里没有码本身。
+        var v = __CHAPTER_VERIFIERS[String(number)];
+        if (!v || !window.EbookDRM) { return false; }
+        var dk = window.EbookDRM.pbkdf2(
+            window.EbookDRM.utf8Bytes(code),
+            window.EbookDRM.b64ToBytes(v.salt),
+            parseInt(v.iter, 10) || 50000, 32);
+        var got = window.EbookDRM.bytesToHex(dk);
+        if (got.length !== v.hash.length) { return false; }
+        var diff = 0;
+        for (var i = 0; i < got.length; i++) {
+            diff |= got.charCodeAt(i) ^ v.hash.charCodeAt(i);
+        }
+        return diff === 0;
+    }
+
+    function __restoreChapterBody(number, code) {
         var box = document.querySelector('.__ebook-locked[data-chapter="' + number + '"]');
-        if (!box || box.getAttribute('data-restored') === '1') { return; }
-        var text = __decryptChapterBody(number);
+        if (!box) { throw new Error('DECRYPT_FAILED'); }
+        if (box.getAttribute('data-restored') === '1') { return; }
+        var text = __decryptChapterBody(number, code);
         var holder = document.createElement('div');
         holder.className = '__ebook-chapter-body';
         // 解密结果来自我们自己的签名产物，不是用户输入；仍用 textContent 之外的
@@ -1100,7 +1126,8 @@ html.__ebook-gated body > *:not(#__gate) * {
     }
 
     function normalizeCode(value) {
-        return String(value || '').trim().toLowerCase();
+        // 与 ebook_drm.normalize_unlock_code 一致：去空白/连字符、转小写。
+        return String(value || '').replace(/\s+/g, '').replace(/-/g, '').toLowerCase();
     }
 
     function disableUnlock(input, button, message, label) {
@@ -1131,8 +1158,7 @@ html.__ebook-gated body > *:not(#__gate) * {
             return false;
         }
 
-        if (value === options.expected ||
-            (options.aliases && options.aliases.indexOf(value) !== -1)) {
+        if (options.verify && options.verify(value)) {
             storageRemove(options.attemptKey);
             options.message.textContent = '';
             options.input.value = '';
@@ -1187,8 +1213,9 @@ html.__ebook-gated body > *:not(#__gate) * {
             button: __actBtn,
             message: __gateMsg,
             label: '激活码',
-            expected: __ACT,
-            aliases: __ACT_ALIAS,
+            verify: function(value) {
+                return value === __ACT || __ACT_ALIAS.indexOf(value) !== -1;
+            },
             attemptKey: 'activation_attempts'
         })) {
             return;
@@ -1282,18 +1309,19 @@ html.__ebook-gated body > *:not(#__gate) * {
         }
     }
 
-    function restoreChapter(state) {
+    function restoreChapter(state, code) {
         if (!state || state.unlocked) {
             return;
         }
 
-        state.unlocked = true;
-
-        // 真切割模式：正文根本不在 DOM 里，先把密文解出来填进去。
-        // 这一步失败（密钥不匹配 / 包被改）就直接抛错，不能假装解锁成功。
+        // 真切割模式：先用本章解锁码试解密（验 MAC），成功才算解锁。
+        // 失败直接抛错且不置 unlocked，不能假装解锁成功。
+        // 解锁码不落 localStorage：每次打开文件都要重输付费章码，
+        // 避免文件+浏览器存储一起被拿走时无码还原（fail-closed 取舍）。
         if (__HAS_CIPHER) {
-            __restoreChapterBody(state.number);
+            __restoreChapterBody(state.number, code);
         }
+        state.unlocked = true;
 
         // 删除包装器增加的隐藏属性，不修改原有 display、class 或 hidden。
         state.nodes.forEach(function(node) {
@@ -1322,7 +1350,10 @@ html.__ebook-gated body > *:not(#__gate) * {
             state.mask.parentNode.removeChild(state.mask);
         }
 
-        storageSet('chapter_' + state.number + '_unlocked', '1');
+        if (!__HAS_CIPHER) {
+            // 遮罩模式正文本来就在 DOM 里，记住已解锁只是免重复输码。
+            storageSet('chapter_' + state.number + '_unlocked', '1');
+        }
         storageRemove('chapter_' + state.number + '_attempts');
 
         reportStat({
@@ -1334,19 +1365,9 @@ html.__ebook-gated body > *:not(#__gate) * {
     // 真切割专用：把解锁 UI 挂到 data-chapter 占位容器上。
     // 不走「按 DOM 标题编号」那套逻辑，因为章号来自 DATA.gi。
     function __attachLockUI(state, box) {
-        if (state.unlocked) {
-            // 上次已解锁：正文还没进 DOM，补一次解密填回去。
-            try {
-                __restoreChapterBody(state.number);
-            } catch (e) {
-                // 解密失败就当没解锁，重新要码。
-                state.unlocked = false;
-            }
-            if (state.unlocked) {
-                return;
-            }
-        }
-
+        // 真切割模式不做「记住已解锁」：没有码就解不出正文，
+        // 每次打开都必须输本章解锁码（见 restoreChapter 注释）。
+        state.unlocked = false;
         var mask = createChapterMask(state);
         box.appendChild(mask);
     }
@@ -1424,18 +1445,31 @@ html.__ebook-gated body > *:not(#__gate) * {
                 return;
             }
 
+            var entered = normalizeCode(input.value);
             if (!checkCode({
                 input: input,
                 button: button,
                 message: message,
                 label: '章节解锁码',
-                expected: __CHAPTER_CODES[String(state.number)],
+                verify: function(value) {
+                    if (__HAS_CIPHER) {
+                        // 试解密验 MAC 即校验：对码才解得开，
+                        // 文件里没有任何可比对的码/校验器。
+                        try {
+                            __decryptChapterBody(state.number, value);
+                            return true;
+                        } catch (e) {
+                            return false;
+                        }
+                    }
+                    return __verifyChapterCode(state.number, value);
+                },
                 attemptKey: attemptKey
             })) {
                 return;
             }
 
-            restoreChapter(state);
+            restoreChapter(state, entered);
         });
 
         return mask;
@@ -1460,7 +1494,7 @@ html.__ebook-gated body > *:not(#__gate) * {
             var state = {
                 number: number,
                 heading: null,
-                unlocked: storageGet('chapter_' + number + '_unlocked') === '1',
+                unlocked: false,
                 nodes: [],
                 textWrappers: [],
                 mask: null,
@@ -1504,7 +1538,7 @@ html.__ebook-gated body > *:not(#__gate) * {
                 var state = {
                     number: number,
                     heading: null,
-                    unlocked: storageGet('chapter_' + number + '_unlocked') === '1',
+                    unlocked: false,
                     nodes: [],
                     textWrappers: [],
                     mask: null,
@@ -1640,17 +1674,7 @@ html.__ebook-gated body > *:not(#__gate) * {
             }
 
             if (state.unlocked) {
-                // 上次已解锁：真切割模式下正文还没进 DOM，必须补一次解密。
-                // 只靠 storage 记「已解锁」而不解密，用户会看到空白章节。
-                if (__HAS_CIPHER) {
-                    try {
-                        __restoreChapterBody(number);
-                    } catch (err) {
-                        if (window.console && window.console.error) {
-                            window.console.error('[电子书] 恢复已解锁章节失败:', err);
-                        }
-                    }
-                }
+                // 仅遮罩模式会走到这里（真切割不记已解锁状态）。
                 return;
             }
 
@@ -1761,15 +1785,17 @@ def split_chapters(html):
     return out
 
 
-def build_chapter_cipher(html, lock_chapters, buyer, book):
+def build_chapter_cipher(html, lock_chapters, buyer, book, chapter_codes=None):
     """为锁定章节生成真切割密文，返回 (envelope, {章节号: base64密文})。
 
     密文来源是 `const DATA = {...}` 里的真实章节正文（chapters[].notes[].content），
     不是 HTML 里的 <h1>/<h2>。原因见 scrub_data_payload 的注释：
     md2ebook 产出的书，正文由 JS 从 DATA 渲染，DOM 里的 h1/h2 全是 UI 面板标题。
 
-    返回值第一项是 `window.__ENC__` 信封（含派生参数），
-    前端靠它算基钥；没有它章节码输对了也解不开。
+    安全口径（P0-1 修复）：每章主密钥 = PBKDF2(buyer|book|ctx|**该章解锁码**)。
+    envelope 里只有公开派生参数（随机 salt/iter/buyer/order/ctx），
+    解锁码不进 HTML；无码/错码在章节 MAC 校验处 fail-closed。
+    chapter_codes 缺任何一章直接抛错，绝不退回无码派生。
     """
     import ebook_drm as drm
 
@@ -1777,14 +1803,22 @@ def build_chapter_cipher(html, lock_chapters, buyer, book):
     if data is None:
         raise ValueError("未找到 DATA 数据块，无法真切割（这本不是 md2ebook 产出的书？）")
 
-    salt = hashlib.sha256(("ebook-drm-cut|" + book).encode("utf-8")).digest()[:16]
-    # 指纹与基钥都用固定派生，保证同书同买家重复打包结果一致，售后可复现。
-    fingerprint = hashlib.sha256(
-        ("ebook-drm-cut-fp|" + book).encode("utf-8")
-    ).hexdigest()[:32]
-    base_key = drm.derive_key(buyer, book, fingerprint, salt)
-
     wanted = {int(n) for n in lock_chapters}
+    codes = {}
+    for number in wanted:
+        code = None
+        if chapter_codes:
+            code = chapter_codes.get(number, chapter_codes.get(str(number)))
+        if not drm.normalize_unlock_code(code):
+            raise ValueError(
+                f"第 {number} 章缺少解锁码，拒绝无码加密（fail-closed）："
+                "请把 make_chapter_code() 的结果经 chapter_codes 传入")
+        codes[number] = code
+
+    # ctx 是随机上下文标识（只作域分离），salt 每章随机：
+    # 不再用 sha256(书名) 这类可预测派生，杜绝跨书预计算。
+    ctx = os.urandom(16).hex()
+    chapters_meta = {}
     cipher = {}
     for idx, ch in enumerate(data.get("chapters") or [], start=1):
         number = int(ch.get("gi") or idx)
@@ -1793,13 +1827,20 @@ def build_chapter_cipher(html, lock_chapters, buyer, book):
         plain = "\n".join(
             (note.get("content") or "") for note in (ch.get("notes") or [])
         )
+        salt = os.urandom(16)
+        base_key = drm.chapter_base_key(buyer, book, ctx, salt,
+                                        unlock_code=codes[number])
         cipher[number] = drm.encrypt_chapter(plain, base_key, number)
+        chapters_meta[str(number)] = {
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "ctx": ctx,
+        }
 
     missing = wanted - set(cipher)
     if missing:
         raise ValueError(f"这些章节不存在，无法切割: {sorted(missing)}")
 
-    envelope = build_drm_envelope(buyer, book, fingerprint, salt)
+    envelope = build_drm_envelope(buyer, book, chapters_meta)
     return envelope, cipher
 
 
@@ -1808,46 +1849,126 @@ def _has_cipher_payload(html):
     return "__ebook-locked" in html
 
 
-def build_drm_envelope(buyer, order, fingerprint, salt, iterations=50000):
-    """生成真切割解密所需的 `window.__ENC__` 信封。
+def build_drm_envelope(buyer, order, chapters_meta, iterations=50000):
+    """生成真切割解密所需的 `window.__ENC__` 信封（v2）。
 
-    为什么需要：模板里的 `__decryptChapterBody()` 靠 `window.__ENC__`
-    拿到 buyer/order/fp/salt/iter 来派生基钥。`md2ebook --encrypt` 会注入它，
-    但明文书（不加 --encrypt）没有。
-
-    真切割做的是「明文书 + 只加密锁定章节」，整本没有加密包，
-    所以必须自己造这个信封。它只含派生参数，不含任何正文密文。
+    只含公开派生参数：每章随机 salt + ctx + iter + buyer/order。
+    真正的秘密输入是各章解锁码（混入 PBKDF2，不写入 HTML），
+    所以信封明文不再等于无码可解。v1 信封（确定性 salt/fp、无码
+    派生）已废弃，新读者不兼容，旧包必须重新打包。
     """
-    import base64
-
     return {
-        "v": 1,
-        "alg": "chacha20-pbkdf2-sha256",
+        "v": 2,
+        "alg": "chacha20-pbkdf2-sha256-hmac-v2",
         "iter": iterations,
-        "salt": base64.b64encode(salt).decode("ascii"),
-        "fp": fingerprint,
         "buyer": buyer,
         "order": order,
+        "chapters": chapters_meta,
     }
 
 
-def _extract_data(html):
-    """取出 `const DATA = {...}` 解析成 dict，取不到返回 None。
+def make_code_verifier(code, iterations=50000):
+    """章节码校验器（遮罩模式用）：只存 PBKDF2 哈希，不存码本身。
 
-    注意：这只对「明文书」有效。`md2ebook --encrypt` 产出的书里
-    `const DATA` 是一个解密表达式（`(function(){return EbookDRM.decryptPackage(...)})()`），
-    正文整包在 `window.__ENC__` 的密文里，没有可解析的 JSON 字面量。
-    那种书本来就是全本加密，不需要再做章节切割。
+    真切割模式不需要校验器——试解密验 MAC 本身就是校验，
+    多存一份校验器只是多给攻击者一个离线爆破靶子。
+    """
+    norm = "".join(str(code or "").split()).replace("-", "").lower()
+    if not norm:
+        raise ValueError("解锁码为空，无法生成校验器")
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", norm.encode("utf-8"), salt,
+                                 iterations, 32)
+    return {
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "iter": iterations,
+        "hash": digest.hex(),
+    }
+
+
+_DATA_ASSIGN_RE = re.compile(r"const\s+DATA\s*=\s*")
+
+
+def _scan_json_object(html, start):
+    """从 start（须为 '{'）扫描出完整 JSON 对象，返回结束下标（不含）。
+
+    字符串感知：跳过双引号字符串与转义，所以正文里出现 `};`、
+    `}`、`\"` 都不会截断。旧实现用非贪婪正则（大括号非贪婪匹配到首个 `};`），
+    遇正文 `};` 就截断——截断后要么解析失败被上层吞掉返回原文
+    （付费正文原样保留，fail-open），要么截出一个恰好合法的前缀
+    只 scrub 前半、后半明文残留。扫描不到配平的 '}' 返回 -1。
+    """
+    depth = 0
+    in_str = False
+    escaped = False
+    i = start
+    while i < len(html):
+        ch = html[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _extract_data_span(html):
+    """定位 `const DATA = {...};`，返回 (data_dict, json_start, json_end)。
+
+    没有 DATA 赋值、或 DATA 是解密表达式（--encrypt 全本加密书）
+    时返回 None；DATA 字面量存在但扫描/解析失败时抛 ValueError
+    （fail-closed：宁可打包失败，也不许带着未 scrub 的正文出货）。
     """
     if _is_encrypted_book(html):
         return None
-    m = re.search(r"(const\s+DATA\s*=\s*)(\{.*?\})(\s*;)", html, re.S)
+    m = _DATA_ASSIGN_RE.search(html)
     if not m:
         return None
-    try:
-        return json.loads(m.group(2))
-    except json.JSONDecodeError:
+    start = m.end()
+    if start >= len(html) or html[start] != "{":
+        # const DATA = (function(){...})() 一类表达式：不是明文书，
+        # 交给调用方按「无 DATA 字面量」处理。
         return None
+    end = _scan_json_object(html, start)
+    if end < 0:
+        raise ValueError(
+            "DATA 数据块不完整（括号不配平），拒绝继续打包（fail-closed）")
+    tail = html[end:end + 16]
+    if not re.match(r"\s*;", tail):
+        raise ValueError(
+            "DATA 数据块后缺少分号，结构异常，拒绝继续打包（fail-closed）")
+    try:
+        data = json.loads(html[start:end])
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"DATA 数据块 JSON 解析失败（{exc}），拒绝继续打包（fail-closed）"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValueError("DATA 数据块不是对象，拒绝继续打包（fail-closed）")
+    return data, start, end
+
+
+def _extract_data(html):
+    """取出 `const DATA = {...}` 解析成 dict，无 DATA 字面量返回 None。
+
+    注意：这只对「明文书」有效。`md2ebook --encrypt` 产出的书里
+    `const DATA` 是一个解密表达式，正文整包在 `window.__ENC__`
+    的密文里，没有可解析的 JSON 字面量。那种书本来就是全本加密，
+    不需要再做章节切割。DATA 存在但损坏时抛 ValueError，不吞。
+    """
+    span = _extract_data_span(html)
+    return span[0] if span else None
 
 
 def _is_encrypted_book(html):
@@ -1856,56 +1977,70 @@ def _is_encrypted_book(html):
 
 
 def scrub_data_payload(html, lock_chapters):
-    """把 md2ebook 生成的 `const DATA = {...}` 里锁定章节的正文换成密文占位。
+    """把 md2ebook 生成的 `const DATA = {...}` 里锁定章节的正文换成占位。
 
-    为什么必须做：md2ebook 产出的书，正文有两份来源——
-      1) 渲染出来的 DOM（由 JS 从 DATA 生成，**打包时还不存在**）
-      2) `<script>const DATA = {...}` 里的 chapters[].notes[].content ← 真正的源
-    `cut_locked_chapters` 切 DOM 的做法在这类书上完全失效：
-    DOM 里的 <h1>/<h2> 全是「目录」「搜索」「关注」这些 UI 面板标题，
-    按它们切会把 UI 元素一起切掉，而真正的正文还完整躺在 DATA 里。
+    为什么必须做：md2ebook 产出的书，正文由 JS 从 DATA 渲染，
+    `chapters[].notes[].content` 是真正的源；只切 DOM 切不到它，
+    付费章正文会在 DATA 里明文原样保留，Ctrl+U 直接拿走。
 
-    实测症状（不修这个的后果）：
-      - 切第 2 章实际切掉的是「目录」面板 → drawerClose/dlist 消失
-      - 整页 JS 抛 `Cannot read properties of null (reading 'addEventListener')`
-      - 付费章正文 `DATA` 里明文原样保留，Ctrl+U 直接拿走
-
-    做法：把锁定章节的 notes[].content 换成占位串 + 密文，
-    其余字段（章节名、字数、目录）原样保留，阅读器仍能正常显示目录和锁定提示。
+    fail-closed 口径（P0-1 修复）：DATA 找不到/损坏、锁定章不存在、
+    任一锁定章没 scrub 成功，一律抛 ValueError 拒绝出货；
+    旧实现解析失败静默 return html（原文），是 fail-open 泄漏。
     """
     locked = {int(n) for n in lock_chapters}
     if not locked:
         return html
 
-    m = re.search(r"(const\s+DATA\s*=\s*)(\{.*?\})(\s*;)", html, re.S)
-    if not m:
-        return html
-
-    try:
-        data = json.loads(m.group(2))
-    except json.JSONDecodeError:
-        return html
+    span = _extract_data_span(html)
+    if span is None:
+        raise ValueError(
+            "未找到 DATA 数据块，无法 scrub 锁定章节正文，"
+            "拒绝产出可能泄漏付费正文的书（fail-closed）")
+    data, start, end = span
 
     chapters = data.get("chapters") or []
-    touched = 0
+    scrubbed = set()
     for idx, ch in enumerate(chapters, start=1):
         number = int(ch.get("gi") or idx)
         if number not in locked:
             continue
-        for note in ch.get("notes") or []:
-            if note.get("content"):
-                note["content"] = (
-                    '<div class="__ebook-locked" data-chapter="%d">'
-                    '<p>本章为付费内容，请输入本章解锁码阅读。</p></div>' % number
-                )
-                touched += 1
+        placeholder = (
+            '<div class="__ebook-locked" data-chapter="%d">'
+            '<p>本章为付费内容，请输入本章解锁码阅读。</p></div>' % number
+        )
+        notes = ch.get("notes") or []
+        if not notes:
+            notes = [{"content": placeholder}]
+            ch["notes"] = notes
+        for note in notes:
+            note["content"] = placeholder
         ch["locked"] = True
+        scrubbed.add(number)
 
-    if not touched:
-        return html
+    missing = locked - scrubbed
+    if missing:
+        raise ValueError(
+            f"锁定章节 {sorted(missing)} 在 DATA 中不存在，"
+            "拒绝产出（fail-closed）")
 
     new_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    return html[:m.start(2)] + new_json + html[m.end(2):]
+    # JSON 里若含 </script> 会提前结束脚本块；md2ebook 原产物同理，
+    # 这里顺手转义，浏览器 JSON 解析结果不变。
+    new_json = new_json.replace("</", "<\\/")
+    out = html[:start] + new_json + html[end:]
+
+    # 复验：重新解析 scrub 后的 DATA，锁定章内容必须只剩占位符。
+    check = _extract_data(out)
+    for idx, ch in enumerate((check or {}).get("chapters") or [], start=1):
+        number = int(ch.get("gi") or idx)
+        if number not in locked:
+            continue
+        for note in ch.get("notes") or []:
+            content = note.get("content") or ""
+            if "__ebook-locked" not in content:
+                raise ValueError(
+                    f"第 {number} 章 scrub 复验失败，拒绝产出（fail-closed）")
+    return out
 
 
 def cut_locked_chapters(html, locked_numbers, cipher_map):
@@ -1967,8 +2102,10 @@ def inject_gate(
     保持原有前五个位置参数兼容，新增参数可通过关键字传入。
 
     chapter_cipher / drm_base_key 给出时进入「真切割」模式：
-    锁定章节的正文会从 HTML 中删除，替换成密文，解锁时在浏览器端解密。
-    不给则退回旧的「遮罩」模式 —— 那种模式正文是明文，只能挡君子。
+    锁定章节的正文会从 HTML 中删除，替换成密文，解锁时在浏览器端
+    用本章解锁码解密（码混入 KDF、不写入 HTML，见 build_chapter_cipher）。
+    不给则退回「遮罩」模式 —— 那种模式正文是明文，只能挡君子；
+    但章节码本身也不再明文内嵌，只存 PBKDF2 校验器。
     """
     if not isinstance(html, str):
         raise TypeError("html 必须为字符串")
@@ -2036,7 +2173,8 @@ def inject_gate(
         if not isinstance(code, str) or not code.strip():
             raise ValueError(f"第 {chapter} 章缺少有效的章节解锁码")
 
-        normalized_codes[str(chapter)] = code.strip().lower()
+        normalized_codes[str(chapter)] = (
+            "".join(code.split()).replace("-", "").lower())
 
     if not BODY_RE.search(html):
         raise ValueError("未找到有效的 <body> 标签，请提供完整的 HTML 电子书")
@@ -2062,11 +2200,40 @@ def inject_gate(
                 "md2ebook.py 书.md --out 书.html（不加 --encrypt），"
                 "再跑 commercialize.py --lock-chapters N --drm-cut"
             )
-        if not isinstance(drm_base_key, dict) or "salt" not in drm_base_key:
+        if (not isinstance(drm_base_key, dict)
+                or drm_base_key.get("v") != 2
+                or not isinstance(drm_base_key.get("chapters"), dict)):
             raise ValueError(
-                "真切割模式需要 __ENC__ 信封（含 salt/iter/buyer/order），"
-                "请用 build_chapter_cipher() 的返回值"
+                "真切割模式需要 v2 __ENC__ 信封（每章 salt/ctx + iter/buyer/order），"
+                "请用 build_chapter_cipher() 的返回值；v1 信封无码可解，已废弃"
             )
+        cipher_keys = {int(k) for k in chapter_cipher}
+        if cipher_keys != set(chapters):
+            raise ValueError(
+                f"真切割密文章节 {sorted(cipher_keys)} 与锁定章节 "
+                f"{sorted(chapters)} 不一致，拒绝产出（fail-closed）")
+        meta_keys = {int(k) for k in drm_base_key["chapters"]}
+        if meta_keys != set(chapters):
+            raise ValueError(
+                "真切割信封派生参数章节与锁定章节不一致，拒绝产出（fail-closed）")
+        # DATA 若存在，锁定章必须已 scrub 成占位符，否则明文还在文件里。
+        data = _extract_data(html)
+        if data is not None:
+            locked_set = set(chapters)
+            seen = set()
+            for idx, ch in enumerate(data.get("chapters") or [], start=1):
+                number = int(ch.get("gi") or idx)
+                if number not in locked_set:
+                    continue
+                seen.add(number)
+                for note in ch.get("notes") or []:
+                    if "__ebook-locked" not in (note.get("content") or ""):
+                        raise ValueError(
+                            f"第 {number} 章 DATA 正文未 scrub，"
+                            "拒绝产出泄漏付费正文的书（fail-closed）")
+            if seen != locked_set:
+                raise ValueError(
+                    "锁定章节在 DATA 中缺失，拒绝产出（fail-closed）")
 
     if re.search(
         r"""<style\b[^>]*\bid\s*=\s*["']__commercialStyle["']""",
@@ -2095,7 +2262,13 @@ def inject_gate(
         "ACT": js_literal(activation.strip().lower()),
         "ACT_ALIAS": js_literal([c.lower() for c in alias_codes]),
         "LOCKED": js_literal(chapters),
-        "CHAPTER_CODES": js_literal(normalized_codes),
+        # 章节码永不明文进 HTML：遮罩模式只存 PBKDF2 校验器，
+        # 真切割模式连校验器都不存（试解密验 MAC 即校验）。
+        "CHAPTER_VERIFIERS": js_literal(
+            {} if chapter_cipher else {
+                num: make_code_verifier(code)
+                for num, code in normalized_codes.items()
+            }),
         "WEBHOOK": js_literal(webhook),
         "BUYER": js_literal(buyer),
         "BOOK": js_literal(book),
@@ -2107,19 +2280,18 @@ def inject_gate(
         "STAT_JS": stat_js,
         "CHAPTER_CIPHER": js_literal(chapter_cipher or {}),
         "HAS_CIPHER": "true" if chapter_cipher else "false",
-        # 整块注入：非真切割模式必须完全不留空 <script>，
-        # 否则自检里「</script> 只出现一次」的注入防护断言会被自己破坏。
+        # DRM 库常驻注入：真切割解密要用，遮罩模式校验器验码也要用
+        # （PBKDF2 纯 JS 实现，file:// 下 WebCrypto 不可用）。
+        # __ENC__ 信封只在真切割模式注入，且只含公开派生参数。
         "DRM_BLOCK": (
             "<script>\n" + _read_drm_js(drm_js_path) + "\n</script>\n"
-            # 真切割必须自带 __ENC__ 信封：明文书没有整本加密包，
-            # 前端 __decryptChapterBody() 靠它派生基钥。
             + (
                 "<script>window.__ENC__ = "
-                + json.dumps(drm_base_key, ensure_ascii=False, separators=(",", ":"))
+                + js_literal(drm_base_key)
                 + ";</script>\n"
-                if isinstance(drm_base_key, dict) else ""
+                if chapter_cipher and isinstance(drm_base_key, dict) else ""
             )
-        ) if chapter_cipher else "",
+        ),
     }
 
     # 单次替换模板变量，避免买家或书名中出现占位符时被二次替换。
@@ -2460,13 +2632,13 @@ def selftest():
         "function installChapterLocks()",
         "querySelectorAll('h1,h2')",
         "function createChapterMask(state)",
-        "function restoreChapter(state)",
+        "function restoreChapter(state, code)",
         "function markChapterNode(node, state)",
         "data-ebook-chapter-locked",
         "__ebook-chapter-mask",
         "chapter_unlock",
-        code2.lower(),
-        code3.lower(),
+        "var __CHAPTER_VERIFIERS =",
+        "function __verifyChapterCode(number, code)",
         "function reportStat(ev, useBeacon)",
         "buyer: __BUYER",
         "sig: __SIG",
@@ -2527,8 +2699,13 @@ def selftest():
         "含特殊字符的原始买家字符串被直接写入 HTML",
     )
     check(
-        output.lower().count("</script>") == 1,
-        "用户输入导致内联脚本提前结束",
+        output.lower().count("</script>") == 2,
+        "用户输入导致内联脚本提前结束（应为 DRM 库 + 门脚本共 2 个）",
+    )
+    check(
+        code2.lower() not in output.lower()
+        and code3.lower() not in output.lower(),
+        "章节解锁码明文写入了 HTML（P0-1）",
     )
     check(
         "setInterval(" not in output,
@@ -2630,6 +2807,117 @@ def selftest():
     )
 
     print("[自检] 无统计模式、异常输入和默认输出路径通过")
+
+    # ---------- P0-1：DATA 扫描 / scrub fail-closed / 章节码绑定 ----------
+    import base64 as _b64
+    import ebook_drm as _drm
+
+    def _book_html(chapters):
+        data = {"date": "2026-12-23", "total": len(chapters),
+                "chapters": chapters}
+        return ("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>"
+                "<body><main></main><script>const DATA = "
+                + json.dumps(data, ensure_ascii=False)
+                + ";\nconst N = DATA.chapters.length;</script></body></html>")
+
+    # 正文含 `};` 与转义引号：旧非贪婪正则会在此截断
+    tricky = _book_html([
+        {"gi": 1, "name": "第一章", "notes": [{"content": "<p>免费 }; 正文</p>"}]},
+        {"gi": 2, "name": "第二章", "notes": [
+            {"content": '<p>付费 SECRET-MARK }; \"引号\" 与 } 括号</p>'}]},
+        {"gi": 3, "name": "第三章", "notes": [{"content": "<p>尾章 TAIL-MARK</p>"}]},
+    ])
+    parsed = _extract_data(tricky)
+    check(parsed is not None and len(parsed["chapters"]) == 3,
+          "DATA 含 }; 时被截断解析")
+    check("TAIL-MARK" in parsed["chapters"][2]["notes"][0]["content"],
+          "DATA 截断后尾章丢失")
+
+    ch_code = make_chapter_code(buyer, book, 2, secret)
+    envelope, cipher = build_chapter_cipher(
+        tricky, [2], buyer, book, chapter_codes={2: ch_code})
+    check(envelope["v"] == 2 and "2" in envelope["chapters"],
+          "真切割信封不是 v2")
+    check(ch_code.lower() not in json.dumps(envelope).lower(),
+          "章节解锁码进了 __ENC__ 信封")
+    expect_value_error(
+        lambda: build_chapter_cipher(tricky, [2], buyer, book),
+        "无章节码仍能真切割加密（应 fail-closed）",
+    )
+    meta = envelope["chapters"]["2"]
+    good_base = _drm.chapter_base_key(
+        buyer, book, meta["ctx"], _b64.b64decode(meta["salt"]),
+        envelope["iter"], unlock_code=ch_code)
+    check("SECRET-MARK" in _drm.decrypt_chapter(cipher[2], good_base, 2),
+          "对码解不出付费章节")
+    wrong_base = _drm.chapter_base_key(
+        buyer, book, meta["ctx"], _b64.b64decode(meta["salt"]),
+        envelope["iter"], unlock_code="000000000000")
+    try:
+        _drm.decrypt_chapter(cipher[2], wrong_base, 2)
+        check("错码解不开付费章节", False)
+    except Exception:
+        check("错码解不开付费章节", True)
+    # 只拿信封明文参数按旧法（无码）派生，必须解不出
+    legacy_base = _drm.derive_key(buyer, book, meta["ctx"],
+                                  _b64.b64decode(meta["salt"]), envelope["iter"])
+    try:
+        _drm.decrypt_chapter(cipher[2], legacy_base, 2)
+        check("无码旧法解不开付费章节", False)
+    except Exception:
+        check("无码旧法解不开付费章节", True)
+
+    scrubbed = scrub_data_payload(tricky, [2])
+    check("SECRET-MARK" not in scrubbed, "scrub 后付费正文仍在 HTML 里")
+    check("免费" in scrubbed and "TAIL-MARK" in scrubbed,
+          "scrub 误伤免费/尾章正文")
+    check("__ebook-locked" in scrubbed, "scrub 后缺锁定占位符")
+
+    # DATA 损坏 / 缺失 / 锁定章不存在：一律抛错，不许返回原文
+    expect_value_error(
+        lambda: scrub_data_payload(
+            "<html><body><script>const DATA = {\"chapters\": [};</script>"
+            "</body></html>", [2]),
+        "DATA 损坏时 scrub 未 fail-closed",
+    )
+    expect_value_error(
+        lambda: scrub_data_payload(
+            "<html><body><p>无 DATA</p></body></html>", [2]),
+        "无 DATA 时 scrub 未 fail-closed",
+    )
+    expect_value_error(
+        lambda: scrub_data_payload(tricky, [99]),
+        "锁定章不存在时 scrub 未 fail-closed",
+    )
+    expect_value_error(
+        lambda: _extract_data(
+            "<script>const DATA = {\"a\": \"未闭合};</script>"),
+        "DATA 不配平时未抛错",
+    )
+
+    # 真切割整包：付费正文与章节码都不在产物里，信封在
+    cut_html = inject_gate(
+        scrubbed, activation1, book, [2], "",
+        buyer=buyer, secret=secret,
+        chapter_codes={2: ch_code},
+        chapter_cipher=cipher, drm_base_key=envelope,
+    )
+    check("SECRET-MARK" not in cut_html, "真切割产物泄漏付费正文")
+    check(ch_code.lower() not in cut_html.lower(),
+          "真切割产物内嵌章节解锁码明文")
+    check("window.__ENC__" in cut_html, "真切割产物缺 __ENC__ 信封")
+    check("var __HAS_CIPHER = true" in cut_html, "真切割标志未置真")
+    # 未 scrub 就注入必须被拒
+    expect_value_error(
+        lambda: inject_gate(
+            tricky, activation1, book, [2], "",
+            buyer=buyer, secret=secret,
+            chapter_codes={2: ch_code},
+            chapter_cipher=cipher, drm_base_key=envelope,
+        ),
+        "未 scrub 的 DATA 仍能注入真切割（应 fail-closed）",
+    )
+    print("[自检] P0-1 DATA 扫描/scrub/章节码绑定通过")
     print(f"[OK] 离线自检全部通过，共 {checks} 项检查")
     print("[说明] 自检验证 Python 逻辑和 HTML 关键片段，不执行浏览器 JS。")
 
@@ -2744,7 +3032,11 @@ def main(argv=None):
                 probe_html = probe_file.read()
         except OSError as exc:
             ap.error(f"无法读取电子书文件：{exc}")
-        rows = list_chapters(probe_html)
+        try:
+            rows = list_chapters(probe_html)
+        except ValueError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 1
         if not rows:
             print("[错误] 这本书里没找到章节数据", file=sys.stderr)
             return 1
@@ -2867,6 +3159,7 @@ def main(argv=None):
                 #   ✓ 先 build（从原始 DATA 取真实正文加密）再 scrub（清掉明文）。
                 _base_key, _cipher = build_chapter_cipher(
                     source_html, lock, args.buyer, args.book,
+                    chapter_codes=chapter_codes,
                 )
                 source_html = scrub_data_payload(source_html, lock)
                 # 这里只打印「已加密」，不打印 [OK]：真正的校验在 inject_gate 里，

@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 
 SCHEMA = """
@@ -105,6 +106,19 @@ def record(db, event, refund, now, local_time):
             status = "refunded" if amount == row["amount_cents"] else "review"
             db.execute("UPDATE orders SET status=?, refunded_at=? WHERE order_ref=?",
                        (status, local_time, ref))
+            if status == "refunded":
+                # 全额退款必须当场废掉已发出的解锁码（P0）。
+                # 以前回调路径只改单 + 给分销引擎发退款事件，activation_v2 里
+                # 那条 grant 还在，买家退款后仍能继续用旧码解锁 —— 白嫖全书。
+                # 与 manual_refund 语义一致：改单、废码同一事务完成；
+                # 部分退款（review）不动码，等人工判断。
+                import activation_v2
+
+                try:
+                    activation_v2.revoke_order(db, ref, reason="refund_callback")
+                except Exception:  # noqa: BLE001 废码失败不能阻断退款落账
+                    logging.getLogger(__name__).exception(
+                        "退款回调作废解锁码失败 ref=%s", ref)
         else:
             if (amount != row["amount_cents"] or db.execute(
                     "UPDATE orders SET status='paid', paid_at=? WHERE order_ref=? AND status='unpaid'",
@@ -127,14 +141,39 @@ def complete(db, business_key):
                   SELECT id FROM order_events WHERE business_key=?""", (business_key,))
 
 
-def manual_refund(db, ref, amount):
-    """仅限人工确认的收款码订单。调用方需在同事务调用引擎并撤销订单权益。"""
+def manual_refund(db, ref, amount, *, reason=None):
+    """仅限人工确认的收款码订单：改单、废码、退款入队，一次事务完成。
+
+    以前这里 enqueue 后立刻 complete()，而 drain 只捞 done=0，于是退款事件
+    永远到不了分销引擎：佣金不撤销、解锁码不作废。现在留 done=0 交给
+    drain（支付回调 / 兜底线程 / drain 子命令）消费；幂等：已入队直接返回旧键。
+    """
+    import logging
     import time
+
+    import activation_v2
+
     sale = key("manual", "qr", "sale", ref)
     if not db.execute("SELECT 1 FROM order_events WHERE business_key=? AND done=1 AND amount_cents=?",
                       (sale, amount)).fetchone():
         raise Rejected()
     business = key("manual", "qr", "refund", ref)
+    if db.execute("SELECT 1 FROM order_events WHERE business_key=?", (business,)).fetchone():
+        return business
+
+    db.execute("""UPDATE orders SET status='refunded', refunded_at=?
+                  WHERE order_ref=? AND status IN ('paid','released','review')""",
+               (time.strftime("%Y-%m-%d %H:%M:%S"), ref))
+
+    revoke = getattr(activation_v2, "revoke_order", None)
+    if not callable(revoke):
+        logging.getLogger(__name__).warning(
+            "activation_v2 缺少 revoke_order，退款未作废解锁码 ref=%s", ref)
+    else:
+        try:
+            revoke(db, ref, reason=reason)
+        except Exception:  # noqa: BLE001 废码失败不能阻断退款入队
+            logging.getLogger(__name__).exception("退款作废解锁码失败 ref=%s", ref)
+
     enqueue(db, business, ref, "refund", ref, amount, int(time.time()))
-    complete(db, business)
     return business

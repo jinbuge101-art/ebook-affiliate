@@ -29,6 +29,7 @@ REQUIRED_ENV = [
     ("EBOOK_ACT_SECRET", "激活码签名密钥", True),
     ("EBOOK_ORDER_TOKEN", "订单查询令牌", True),
     ("EBOOK_DRM_SECRET", "电子书正文加密主密钥", False),
+    ("EBOOK_STAT_TOKEN", "阅读统计报表/上报令牌", False),
 ]
 
 OPTIONAL_ENV = [
@@ -43,6 +44,7 @@ PY_MODULES = [
     ("PIL", "图片处理", True),
     ("qrcode", "二维码（2FA 与推广码，缺了降级为文本）", False),
     ("numpy", "图片矩阵运算", False),
+    ("cryptography", "TLS 证书 / TOTP 加密 / 在线阅读（启动必需）", True),
 ]
 
 PORTS = [("后台管理", "EBOOK_ADMIN_PORT", 8902), ("订单服务", "EBOOK_ORDERS_PORT", 8901)]

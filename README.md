@@ -12,32 +12,36 @@
 ### Windows
 
 ```
-1. 装 Python 3.10+（安装时勾选 "Add Python to PATH"）
-2. 双击 启动.bat
-3. 浏览器自动打开 http://127.0.0.1:8902，用 .env 里的 ADMIN_PASSWORD 登录
+1. 装 Python 3.10+（安装时勾选 "Add Python to PATH"），再 `pip install -r requirements.txt`
+2. 双击 启动.bat（或 `python start.py`）
+3. 浏览器自动打开 https://127.0.0.1:8902（自签证书警告点继续）；
+   先按数据目录 `secrets/totp-enroll.txt` 把 TOTP 绑定加进验证器 App 并删除该文件，
+   再用 .env 里的 ADMIN_PASSWORD + 验证器 6 位码登录
 ```
 
 ### Linux / macOS / Docker
 
 ```bash
-# 本机
+# 本机（默认仅本机可达，后端只绑回环，入口是 TLS 反代）
 ./start.sh
 
-# 或 Docker
-cp .env.example .env     # 先改掉里面的密码和密钥
+# 或 Docker（.env 可选：不提供时密钥在数据卷 /data/.env 自动生成）
 docker compose up -d
-open http://localhost:8902
+open https://127.0.0.1:8902
+# 密码与 TOTP 绑定：docker compose exec app sh -c 'grep ADMIN_PASSWORD /data/.env; cat /data/secrets/totp-enroll.txt'
+# 两个端口默认只发布到宿主机 127.0.0.1，后台不裸暴露；公网部署见 DEPLOYMENT.md
 ```
 
 第一次启动会自动完成这些事，**不需要你设任何环境变量**：
 
 | 自动做的事 | 说明 |
 |---|---|
-| 生成 `.env` | 5 把随机密钥（管理员密码、支付验签、激活码签名、订单令牌、正文加密） |
+| 生成 `.env` | 6 把随机密钥（管理员密码、支付验签、激活码签名、订单令牌、正文加密、统计令牌） |
+| 接齐安全门禁 | 自签 TLS 证书、TOTP 首次绑定、在线激活/内容密钥、固定 Origin 与可信回环代理；后端只绑回环，8902/8901 为 TLS 反代入口 |
 | 建数据目录 | 默认 `~/.ebook-studio/`（books / backups / output 子目录） |
 | 生成 `books.json` | 从 `books.example.json` 复制，改成你的书名价格即可 |
 | 体检 | 6 组检查，缺什么直接告诉你装哪一条 |
-| 拉起服务 | 后台 8902 + 订单 8901，等端口就绪后开浏览器 |
+| 拉起服务 | 后台 https://127.0.0.1:8902 + 订单 https://127.0.0.1:8901，等 HTTPS 健康检查通过后开浏览器 |
 
 单独跑体检：
 
@@ -55,7 +59,7 @@ python scripts/doctor.py --fix  # 缺的目录和配置自动补齐
 | ① 上传你的书 | 把 HTML 放进 `~/.ebook-studio/books/` | 在 `books.json` 里写书名、价格（`amount_cents` 单位是**分**，99 元 = 9900）、文件名 |
 | ② 传收款码 | 后台「💰 收款码直收」 | 传微信/支付宝收款码图片，**不需要商户号、不需要营业执照、零费率** |
 | ③ 建分销员 | 后台「分销员管理」 | 填名字，系统生成推广码 |
-| ④ 发链接 | 复制推广链接 | `http://你的地址:8901/buy?book=书名&ref=推广码` |
+| ④ 发链接 | 复制推广链接 | `https://你的地址:8901/buy?book=书名&ref=推广码`（正式域名部署设 `EBOOK_READER_ORIGIN`，见 `.env.example`） |
 
 买家侧流程：打开链接 → 填邮箱/昵称 → 点「生成订单号」→ 扫码付款（备注填订单号后 6 位）
 → 点「我已付款」→ 你在后台点「确认收款」→ 订单转 `paid`、激活码自动生成、佣金自动计算。
@@ -159,10 +163,14 @@ python run_tests.py
 | `EBOOK_ACT_SECRET` | 激活码 / 统计签名 |
 | `EBOOK_ORDER_TOKEN` | 订单查询与下载签名 |
 | `EBOOK_DRM_SECRET` | 正文加密主密钥 |
+| `EBOOK_STAT_TOKEN` | 阅读统计报表/查询/上报令牌（报表无令牌返回 401） |
 
 可选：`EBOOK_DATA_DIR`、`EBOOK_BOOKS_FILE`、`EBOOK_BOOK_DIR`、`EBOOK_AFF_DB`、
-`EBOOK_SETTINGS_DB`、`EBOOK_HOLD_DAYS`、`EBOOK_ADMIN_PORT`、`EBOOK_ORDERS_PORT`、
-`EBOOK_PAYMENT_URL`、`EBOOK_DEBUG`。
+`EBOOK_SETTINGS_DB`、`EBOOK_BACKUP_DIR`、`EBOOK_HOLD_DAYS`、`EBOOK_ADMIN_PORT`、
+`EBOOK_ORDERS_PORT`、`EBOOK_PAYMENT_URL`、`ADMIN_ORIGIN`、`EBOOK_READER_ORIGIN`、
+`EBOOK_TLS_CERT`、`EBOOK_TLS_KEY`、`EBOOK_STAT_CORS_ORIGINS`（统计 CORS 白名单，
+默认不开放）。完整说明见 `.env.example`。丢了 TOTP 绑定：本机跑
+`python start.py --reset-2fa` 重绑。
 
 ---
 

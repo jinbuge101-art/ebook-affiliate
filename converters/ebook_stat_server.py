@@ -10,7 +10,15 @@ Python 3.10+，仅使用标准库。
     python ebook_stat_server.py --seed-demo
     python ebook_stat_server.py
     python ebook_stat_server.py --port 8899 --db ebook_stats.db
+    EBOOK_STAT_TOKEN=<令牌> python ebook_stat_server.py
     python ebook_stat_server.py --token your-secret-token
+
+鉴权（默认 fail-closed）：
+    报表（GET /）、/api/summary、/api/events 与 POST /stat 全部需要令牌
+    （Authorization: Bearer / X-Token / ?token= 三选一）。
+    无令牌拒绝启动；仅本机调试可加 --allow-unauthenticated-local（限回环）。
+    CORS 默认不开放；跨域上报页用 --cors-origins https://你的域名 白名单，
+    不接受 "*"。
 
 接口：
     POST /stat
@@ -28,6 +36,7 @@ import hmac
 import html
 import json
 import math
+import os
 import secrets
 import sqlite3
 import sys
@@ -42,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 
 # ============================================================
@@ -2058,8 +2067,11 @@ def render_recent_events(events: list[dict[str, Any]]) -> str:
 def render_report(
     summary: dict[str, Any],
     events: list[dict[str, Any]],
+    token: str = "",
 ) -> str:
     overview = summary["overview"]
+    suffix = ("?token=" + quote(token, safe="")) if token else ""
+    events_suffix = ("&token=" + quote(token, safe="")) if token else ""
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2082,9 +2094,9 @@ def render_report(
             </div>
         </div>
         <div class="actions">
-            <a class="button" href="/api/summary">JSON 汇总</a>
-            <a class="button" href="/api/events?limit=100">事件数据</a>
-            <a class="button primary" href="/">刷新报表</a>
+            <a class="button" href="/api/summary{suffix}">JSON 汇总</a>
+            <a class="button" href="/api/events?limit=100{events_suffix}">事件数据</a>
+            <a class="button primary" href="/{suffix}">刷新报表</a>
         </div>
     </header>
 
@@ -2168,9 +2180,13 @@ class EbookStatHTTPServer(ThreadingHTTPServer):
         address: tuple[str, int],
         database: StatisticsDatabase,
         token: str | None,
+        cors_origins: frozenset[str] = frozenset(),
+        allow_unauthenticated: bool = False,
     ) -> None:
         self.database = database
         self.token = token
+        self.cors_origins = cors_origins
+        self.allow_unauthenticated = allow_unauthenticated
         self.rate_limiter = IPAddressRateLimiter()
 
         super().__init__(address, EbookStatRequestHandler)
@@ -2199,17 +2215,20 @@ class EbookStatRequestHandler(BaseHTTPRequestHandler):
         return self.server_version
 
     def end_headers(self) -> None:
-        # 所有响应，包括错误响应和 OPTIONS，均附加 CORS 头。
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header(
-            "Access-Control-Allow-Methods",
-            "GET, HEAD, POST, OPTIONS",
-        )
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, X-Token",
-        )
-        self.send_header("Access-Control-Max-Age", "86400")
+        # CORS 只回显白名单 Origin（--cors-origins），默认不开放跨域。
+        origin = self.headers.get("Origin", "")
+        if origin and origin in self.server.cors_origins:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header(
+                "Access-Control-Allow-Methods",
+                "GET, HEAD, POST, OPTIONS",
+            )
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, X-Token, Authorization",
+            )
+            self.send_header("Access-Control-Max-Age", "86400")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
@@ -2328,12 +2347,16 @@ class EbookStatRequestHandler(BaseHTTPRequestHandler):
         expected = self.server.token
 
         if expected is None:
-            return True
+            # 仅显式 --allow-unauthenticated-local（回环）才放行，默认拒绝。
+            return self.server.allow_unauthenticated
 
         expected_bytes = expected.encode("utf-8")
 
         candidates = list(query.get("token", []))
         candidates.extend(self.headers.get_all("X-Token", []))
+        for auth in self.headers.get_all("Authorization", []):
+            if auth.startswith("Bearer "):
+                candidates.append(auth[len("Bearer "):])
 
         valid = False
 
@@ -2452,7 +2475,11 @@ class EbookStatRequestHandler(BaseHTTPRequestHandler):
             raise ValidationError("请求体必须使用 UTF-8 编码") from exc
 
     def do_OPTIONS(self) -> None:
-        # 预检请求无需 token，否则浏览器无法发出后续请求。
+        # 预检不带 token，但只对白名单 Origin 放行。
+        origin = self.headers.get("Origin", "")
+        if origin and origin not in self.server.cors_origins:
+            self._send_error_json(403, "跨域来源未授权", close=True)
+            return
         try:
             if (
                 self.headers.get("Content-Length", "0") != "0"
@@ -2487,9 +2514,26 @@ class EbookStatRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True})
                 return
 
+            if path in ("/", "/api/summary", "/api/events"):
+                allowed, retry_after = self.server.rate_limiter.allow(
+                    self.client_address[0])
+                if not allowed:
+                    self._send_error_json(
+                        429, "请求过于频繁，请稍后重试", close=True,
+                        extra_headers={"Retry-After": str(retry_after)})
+                    return
+                if not self._token_valid(query):
+                    self._send_error_json(
+                        401, "需要有效令牌（Authorization: Bearer / X-Token / ?token=）",
+                        close=True,
+                        extra_headers={"WWW-Authenticate": "Bearer"})
+                    return
+
             if path == "/":
                 summary, events = self.server.database.report_data()
-                document = render_report(summary, events)
+                document = render_report(
+                    summary, events,
+                    token=(query.get("token") or [""])[0])
                 self._send_html(document)
                 return
 
@@ -3549,8 +3593,10 @@ def parse_arguments() -> argparse.Namespace:
   --selftest  使用临时数据库自检，不启动 HTTP 服务。
   --seed-demo 向指定数据库追加演示数据，然后启动 HTTP 服务。
   默认只监听本机；需要局域网访问时使用 --host 0.0.0.0。
-  --token 只校验 POST /stat，不保护报表及查询接口。
-  对外部署时请另外配置 HTTPS、报表访问控制和网络访问限制。
+  --token（或环境变量 EBOOK_STAT_TOKEN）保护报表、查询接口与 POST /stat；
+  无令牌拒绝启动，仅本机调试可用 --allow-unauthenticated-local。
+  CORS 默认关闭，跨域用 --cors-origins 白名单（不接受 *）。
+  对外部署时请另外配置 HTTPS 与网络访问限制。
 """,
     )
 
@@ -3575,8 +3621,18 @@ def parse_arguments() -> argparse.Namespace:
 
     parser.add_argument(
         "--token",
-        default=None,
-        help="POST /stat 的可选校验令牌",
+        default=os.environ.get("EBOOK_STAT_TOKEN") or None,
+        help="报表/查询/上报令牌（默认读环境变量 EBOOK_STAT_TOKEN）",
+    )
+    parser.add_argument(
+        "--cors-origins",
+        default=os.environ.get("EBOOK_STAT_CORS_ORIGINS", ""),
+        help="CORS 白名单，逗号分隔的 https://域名（默认不开放，不接受 *）",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated-local",
+        action="store_true",
+        help="仅本机调试：无令牌启动（只允许回环监听）",
     )
 
     mode = parser.add_mutually_exclusive_group()
@@ -3610,6 +3666,28 @@ def parse_arguments() -> argparse.Namespace:
     if not args.db.strip():
         parser.error("--db 不能为空")
 
+    origins = set()
+    for raw in args.cors_origins.split(","):
+        origin = raw.strip().rstrip("/")
+        if not origin:
+            continue
+        parsed = urlsplit(origin)
+        if (origin == "*" or parsed.scheme not in ("http", "https")
+                or not parsed.hostname or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment
+                or parsed.username is not None):
+            parser.error("--cors-origins 须为 http(s)://域名 白名单，不接受 *")
+        origins.add(origin)
+    args.cors_origin_set = frozenset(origins)
+
+    if args.token is None and not args.allow_unauthenticated_local and not args.selftest:
+        parser.error(
+            "缺少令牌：设 EBOOK_STAT_TOKEN 或 --token；"
+            "仅本机调试可用 --allow-unauthenticated-local")
+    if args.allow_unauthenticated_local and args.host not in (
+            "127.0.0.1", "localhost", "::1"):
+        parser.error("--allow-unauthenticated-local 只允许回环监听")
+
     return args
 
 
@@ -3637,6 +3715,8 @@ def main() -> int:
             (args.host, args.port),
             database,
             args.token,
+            cors_origins=args.cors_origin_set,
+            allow_unauthenticated=args.allow_unauthenticated_local,
         )
 
         display_host = (
@@ -3663,13 +3743,18 @@ def main() -> int:
         print(f"健康检查：http://{display_host}:{args.port}/health")
         print(f"数据库：{display_db}")
         print(
-            "上报 Token 校验："
-            + ("已启用" if args.token is not None else "未启用")
+            "Token 鉴权（报表/查询/上报）："
+            + ("已启用" if args.token is not None
+               else "未启用（仅本机调试模式）")
+        )
+        print(
+            "CORS 白名单："
+            + (", ".join(sorted(args.cors_origin_set)) or "（不开放跨域）")
         )
         print("请求体上限：64KB")
         print("IP 限流：600 次 / 60 秒")
         print("统计时区：北京时间 UTC+8")
-        print("注意：报表及 GET 查询接口未设置身份认证。")
+        print("报表访问：带令牌打开 /?token=<令牌>，或用 Authorization: Bearer 头。")
         print("按 Ctrl+C 停止服务")
         print("=" * 60, flush=True)
 

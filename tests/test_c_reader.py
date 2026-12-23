@@ -21,7 +21,8 @@ class LegacyReaderTests(unittest.TestCase):
             "<html><body><p>sample</p></body></html>", expected,
             book, [], "", buyer=buyer, secret=secret,
         )
-        gate_js, = re.findall(r"<script>(.*?)</script>", html, re.S)
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        gate_js, = [x for x in scripts if "__gate" in x]
         harness = """
         const window = {};
         const classes = new Set();

@@ -128,6 +128,11 @@ def _derive(key, kid, buyer, book, edition, ref, generation):
     return binding, hmac.digest(key, data, "sha256")[:8].hex()
 
 
+# 撤销哨兵：空 blob。真实 binding 恒为 _derive() 产出的 32 字节 HMAC，
+# 与之永不相等，所以旧码在 redeem_v2 里必然校验失败。
+_REVOKED_BINDING = b""
+
+
 def is_v2(conn: sqlite3.Connection, order_ref: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM activation_v2 WHERE order_ref=?", (order_ref,)
@@ -153,6 +158,9 @@ def issue_v2(conn: sqlite3.Connection, order_ref: str, key: bytes, *,
     ).fetchone()
     if old and tuple(old[:3]) != (buyer, book, edition):
         raise ValueError("订单绑定已变化")
+    if old and old[5] == _REVOKED_BINDING:
+        # 撤销是终态：即使订单仍处于 paid 且未退款，也不允许重新发码。
+        raise ValueError("订单已撤销，禁止重新发码")
     generation = (old[4] + int(rotate)) if old else 1
     binding, code = _derive(key, kid, buyer, book, edition, order_ref, generation)
     if old and not rotate:
@@ -174,6 +182,44 @@ def issue_v2(conn: sqlite3.Connection, order_ref: str, key: bytes, *,
     return code
 
 
+def revoke_order(conn: sqlite3.Connection, order_ref: str, *,
+                 reason=None, prefix: str = "") -> bool:
+    """撤销某订单已发出的解锁码，返回本次是否真的做了撤销动作。
+
+    幂等：该订单从未发码、或已经撤销过，直接返回 False，不抛错也不写库。
+    reason 只用于调用方审计留痕（退款流水在 orders 表），不影响撤销语义。
+
+    实现：generation+1 让 _derive() 算出另一个 binding（旧 generation 派生出的
+    任何码都作废），同时把 binding 落成空 blob 哨兵——即使有人拿密钥按新
+    generation 重算出一个码，也对不上哨兵，无法兑换。于是：
+      * redeem_v2 走 hmac.compare_digest(binding, check)，空 blob 恒不匹配 -> 403；
+      * granted() 还要求 activated_at IS NOT NULL（已清空）-> False；
+      * issue_v2 见到空 blob 直接拒绝，订单即使仍是 paid 也不能重新发码。
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("revoke_order requires write_db")
+    table = prefix + "activation_v2"
+    old = conn.execute(
+        f"SELECT generation,binding FROM {table} WHERE order_ref=?",
+        (order_ref,),
+    ).fetchone()
+    if old is None or old[1] == _REVOKED_BINDING:
+        return False
+    cursor = conn.execute(
+        f"""UPDATE {table}
+           SET generation=?,binding=?,activated_at=NULL
+           WHERE order_ref=? AND binding=?""",
+        (old[0] + 1, _REVOKED_BINDING, order_ref, old[1]),
+    )
+    return cursor.rowcount == 1
+
+
+# 已撤销订单（binding 为空 blob 的哨兵值）依然能 join 出这一行，不需要额外
+# 的撤销列：redeem_v2 里 hmac.compare_digest(binding, check) 对空 blob 恒为
+# False（_derive 只会产出 32 字节），旧码因此 403；granted() 另外要求
+# activated_at IS NOT NULL，而 revoke_order 撤销时已把它清空，故返回 False。
+# 两条路径都 fail-closed，所以不引入 revoked_at 列。
+#
 # Always re-read the order, even when a grant already exists. A pending
 # refund/review, changed ownership or changed product must stop new delivery.
 _OWNED = """

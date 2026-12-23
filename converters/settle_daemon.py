@@ -32,6 +32,7 @@
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -39,6 +40,16 @@ import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
+
+try:  # POSIX 咨询锁
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:  # Windows 咨询锁
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 # 引擎在同目录
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +105,85 @@ def read_hold_days(settings_db: str | None) -> tuple[int, str]:
     return days, "settings"
 
 
+def effective_hold_days(settings_db: str | None,
+                        env_days: int | None = None) -> tuple[int, str]:
+    """观察期取 env 与 settings 两套来源的较长者。
+
+    观察期只能变长不能变短：后台把 hold_days 调大是“多观察几天”的
+    风险控制，env 里写个小值不能把它压回去；反过来 env 写大值也不能被
+    后台的小值覆盖。两侧撞车时以更保守（更长）的一侧为准，避免两个调度器
+    各自按不同观察期释放佣金。
+    """
+    settings_days, settings_source = read_hold_days(settings_db)
+    raw = str(env_days) if env_days is not None else os.environ.get("EBOOK_HOLD_DAYS")
+    if raw is None or not str(raw).strip():
+        return settings_days, settings_source
+    try:
+        env_days = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return settings_days, settings_source + "+env(非法已忽略)"
+    if env_days < MIN_HOLD_DAYS or env_days > MAX_HOLD_DAYS:
+        return settings_days, settings_source + f"+env(越界{env_days}已忽略)"
+    if env_days > settings_days:
+        return env_days, f"env({env_days})"
+    return settings_days, settings_source
+
+
+# ============ 跨进程互斥 ============
+
+class SettleLocked(Exception):
+    """另一个结算进程持有锁。"""
+
+
+def settle_lock_path(db_path: str) -> str:
+    """两侧（orders 服务与 settle_daemon）必须落在同一个锁文件上。
+
+    默认放库所在目录的 settle.lock；两个库不在同一目录、或需要跨机共享时，
+    用 EBOOK_SETTLE_LOCK 显式指定同一个路径。
+    """
+    explicit = os.environ.get("EBOOK_SETTLE_LOCK")
+    if explicit:
+        return explicit
+    folder = os.path.dirname(os.path.abspath(db_path)) or os.curdir
+    return os.path.join(folder, "settle.lock")
+
+
+@contextlib.contextmanager
+def settle_lock(aff_db: str):
+    """跨进程互斥。cron / --loop / 管理后台三处同时跑会互相干扰。"""
+    path = settle_lock_path(aff_db)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise SettleLocked(path) from exc
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError as exc:
+                raise SettleLocked(path) from exc
+        else:  # pragma: no cover
+            locked = True
+        yield path
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 # ============ 到期扫描 ============
 
 def find_due_orders(engine: AffiliateEngine, cutoff: str) -> list[dict]:
@@ -146,8 +236,38 @@ def settle_once(
     dry_run: bool = False,
     verbose: bool = True,
 ) -> dict:
-    """执行一轮结算，返回结构化结果。"""
-    hold_days, hold_source = read_hold_days(settings_db)
+    """执行一轮结算，返回结构化结果。已有进程在跑时直接跳过。"""
+    try:
+        with settle_lock(aff_db):
+            return _settle_once_locked(
+                aff_db, settings_db, dry_run=dry_run, verbose=verbose
+            )
+    except SettleLocked:
+        if verbose:
+            print("[settle_daemon] 另一个结算进程正在运行，本轮跳过")
+        return {
+            "ok": True,
+            "skipped": "settle_locked",
+            "hold_days": None,
+            "hold_source": "skipped",
+            "cutoff": None,
+            "dry_run": dry_run,
+            "scanned": 0,
+            "released_orders": [],
+            "released_count": 0,
+            "released_cents": 0,
+            "failed": [],
+        }
+
+
+def _settle_once_locked(
+    aff_db: str,
+    settings_db: str | None,
+    *,
+    dry_run: bool = False,
+    verbose: bool = True,
+) -> dict:
+    hold_days, hold_source = effective_hold_days(settings_db)
     cutoff = compute_cutoff(hold_days)
 
     result = {
