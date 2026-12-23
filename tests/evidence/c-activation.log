@@ -1,0 +1,62 @@
+test_bound_reissue_and_grant (test_c_activation.ActivationTests.test_bound_reissue_and_grant) ... ok
+test_d02_cross_order_concurrent_failures_restart_and_expiry (test_c_activation.ActivationTests.test_d02_cross_order_concurrent_failures_restart_and_expiry) ... D02 round=1 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=2 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=3 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=4 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=5 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=6 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=7 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=8 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=9 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=10 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=11 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=12 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=13 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=14 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=15 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=16 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=17 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=18 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=19 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=20 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=21 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=22 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=23 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=24 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=25 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=26 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=27 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=28 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=29 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=30 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=31 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=32 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=33 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=34 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=35 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=36 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=37 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=38 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=39 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=40 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=41 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=42 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=43 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=44 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=45 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=46 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=47 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=48 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=49 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+D02 round=50 orders=2 workers=4 grants=0->1 wrong=5 locked_899=429 unlocked_900=200
+ok
+test_key_initialization_and_recovery (test_c_activation.ActivationTests.test_key_initialization_and_recovery) ... ok
+test_legacy_reader_code_isolated (test_c_activation.ActivationTests.test_legacy_reader_code_isolated) ... ok
+test_source_limit_and_sliding_window (test_c_activation.ActivationTests.test_source_limit_and_sliding_window) ... ok
+test_status_refund_and_owner (test_c_activation.ActivationTests.test_status_refund_and_owner) ... ok
+test_original_gate_submit (test_c_reader.LegacyReaderTests.test_original_gate_submit) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 94.166s
+
+OK

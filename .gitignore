@@ -33,6 +33,3 @@ Thumbs.db
 *.bak
 *.bak_*
 新建文本文件.txt
-
-# 验收临时产物
-.verify_tmp/

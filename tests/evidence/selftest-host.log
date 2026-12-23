@@ -1,0 +1,15 @@
+python 3.12.3 sqlite 3.45.1
+markdown absent
+cryptography absent
+pycryptodome absent
+[FAIL] 渲染模板
+[PASS] DRM 加密
+[PASS] 付费门与章节切割
+[PASS] 分销引擎
+[PASS] 订单服务
+[PASS] 后台管理
+[PASS] 收款码直收
+[PASS] 后台运维
+[FAIL] 后台支付
+[FAIL] 后台安全
+baseline check python3 run_tests.py 7/10 exit=1

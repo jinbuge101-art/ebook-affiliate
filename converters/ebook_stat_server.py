@@ -817,6 +817,20 @@ class StatisticsDatabase:
             self._closed = True
             raise
 
+    def _ensure_ref_column(self, table: str) -> bool:
+        statements = {
+            "events": "ALTER TABLE events ADD COLUMN ref TEXT NOT NULL DEFAULT ''",
+            "sessions": "ALTER TABLE sessions ADD COLUMN ref TEXT NOT NULL DEFAULT ''",
+        }
+        if table not in statements:
+            raise ValueError("未知统计表")
+        if self._conn.execute(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name='ref'", (table,)
+        ).fetchone():
+            return False
+        self._conn.execute(statements[table])
+        return True
+
     def _migrate_schema(self) -> None:
         """幂等补列：只加缺失的列，不动已有数据。
 
@@ -825,25 +839,10 @@ class StatisticsDatabase:
         - sessions.ref 也要回填（REFS_SQL 只查 sessions，不回填等于历史归因全丢）
         - 回填与补列放同一事务，失败一起回滚
         """
-        wanted = {
-            "events": {"ref": "TEXT NOT NULL DEFAULT ''"},
-            "sessions": {"ref": "TEXT NOT NULL DEFAULT ''"},
-        }
         added: dict[str, list[str]] = {}
-
-        for table, cols in wanted.items():
-            try:
-                have = {row[1] for row in
-                        self._conn.execute(f"PRAGMA table_info({table})")}
-            except sqlite3.Error:
-                continue
-            for col, decl in cols.items():
-                if col in have:
-                    continue
-                # 加列失败必须抛出：继续跑只会让问题推迟到插入时爆发
-                self._conn.execute(
-                    f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-                added.setdefault(table, []).append(col)
+        for table in ("events", "sessions"):
+            if self._ensure_ref_column(table):
+                added[table] = ["ref"]
 
         # 回填历史 ref。只在刚加列时做一次，但失败要能看见。
         if "ref" in added.get("events", []):

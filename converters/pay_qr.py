@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from urllib.parse import urlsplit
 import hashlib
 import json
 import os
@@ -132,6 +134,23 @@ def _sniff_image(raw: bytes) -> str:
     raise PayQRError("不是有效的图片文件（仅支持 PNG / JPG / GIF / WEBP）")
 
 
+@contextmanager
+def _transaction(db_path, conn):
+    if conn is not None:
+        if not conn.in_transaction:
+            raise PayQRError("确认操作需要写事务")
+        yield conn
+        return
+    init_db(db_path)
+    db = connect(db_path)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+    finally:
+        db.close()
+
+
 def save_qr(
     db_path: str,
     kind: str,
@@ -140,10 +159,15 @@ def save_qr(
     pay_url: str = "",
     account_name: str = "",
     enabled: bool = True,
+    *, conn=None,
 ) -> Dict[str, Any]:
     """保存/更新一套收款码。同一 kind 覆盖旧的，避免越传越乱。"""
     if kind not in QR_KINDS:
         raise PayQRError(f"收款码类型必须是 {QR_KINDS} 之一")
+    if pay_url:
+        url = urlsplit(pay_url)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            raise PayQRError("收款链接必须使用 HTTPS")
     if not image_bytes and not pay_url:
         raise PayQRError("必须上传收款码图片，或填一个收款链接")
     if image_bytes:
@@ -154,9 +178,7 @@ def save_qr(
     else:
         mime, b64 = "", ""
 
-    init_db(db_path)
-    con = connect(db_path)
-    try:
+    with _transaction(db_path, conn) as con:
         t = now_text()
         old = con.execute("SELECT id FROM pay_qr WHERE kind = ?", (kind,)).fetchone()
         if old:
@@ -175,11 +197,8 @@ def save_qr(
                  1 if enabled else 0, len(QR_KINDS), t, t),
             )
             qr_id = cur.lastrowid
-        con.commit()
         return {"ok": True, "id": qr_id, "kind": kind, "has_image": bool(b64),
                 "mime": mime, "pay_url": pay_url}
-    finally:
-        con.close()
 
 
 def list_qr(db_path: str, only_enabled: bool = True) -> List[Dict[str, Any]]:
@@ -331,104 +350,52 @@ def confirm_paid(db_path: str, order_ref: str, reviewer: str = "admin",
 
 def fulfill_order(db_path: str, order_ref: str, reviewer: str = "admin",
                   amount_cents: Optional[int] = None,
-                  act_secret: str = "") -> Dict[str, Any]:
-    """卖家点「确认收款」→ 一次事务内完成：确认收款 + 订单转 paid + 出激活码。
-
-    为什么必须是一个事务：原来 confirm_paid 只写 pay_confirm，订单仍是
-    unpaid；调用方漏掉一次 sync_order_status，就变成「钱收了、书没出」，
-    而且买家页显示已付款、后台显示待付款，谁看都是一笔糊涂账。
-
-    激活码与订单服务用同一算法（ebook_orders.make_activation），
-    保证买家拿到的码在阅读器里能验过 —— 这里绝不自己发明一套。
-
-    返回结构里 delivered 表示订单是否真的可下载了：
-    卖家只看到「已确认」但 delivered=false，就知道书没出成，要处理。
-    """
-    init_db(db_path)
-    con = connect(db_path)
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT * FROM pay_confirm WHERE order_ref=?",
-                          (order_ref,)).fetchone()
-        if not row:
-            con.rollback()
-            raise PayQRError("这笔订单没有待确认记录")
-
-        t = now_text()
-        amt = int(amount_cents) if amount_cents is not None else int(row["amount_cents"])
-
-        if not row["confirmed_at"]:
-            con.execute(
-                """UPDATE pay_confirm SET confirmed_at=?, reviewer=?, amount_cents=?
-                   WHERE order_ref=?""",
-                (t, reviewer[:64], amt, order_ref),
-            )
-
-        # orders 表可能不存在（独立用收款码模块时），如实返回，不假装成功
-        has = con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='orders'"
-        ).fetchone()
-        if not has:
-            con.commit()
-            return {
-                "ok": True,
-                "order_ref": order_ref,
-                "amount_cents": amt,
-                "confirmed_at": t,
-                "delivered": False,
-                "skipped_reason": "no_orders_table",
-            }
-
-        order = con.execute(
-            "SELECT order_ref, buyer_id, book_key, status, activation, paid_at "
-            "FROM orders WHERE order_ref=?", (order_ref,)
-        ).fetchone()
-        if not order:
-            con.commit()
-            return {
-                "ok": True,
-                "order_ref": order_ref,
-                "amount_cents": amt,
-                "confirmed_at": t,
-                "delivered": False,
-                "skipped_reason": "order_not_found",
-            }
-
-        activation = order["activation"] or ""
-        if not activation and act_secret:
-            # 延迟到付款成功才生成：未付款的订单不该拿到可用的激活码。
-            # 必须调用订单服务的官方算法，绝不在这里另写一套 ——
-            # 算法一旦分叉，买家拿到的码在阅读器里验不过，等于没发书。
-            from ebook_orders import make_activation as _make_activation
-            activation = _make_activation(
-                order["buyer_id"], order["book_key"], act_secret
-            )
-
-        paid_at = order["paid_at"] or t
-        con.execute(
-            "UPDATE orders SET status=?, activation=?, paid_at=? WHERE order_ref=?",
-            (STATUS_PAID, activation, paid_at, order_ref),
-        )
-        con.commit()
-
-        return {
-            "ok": True,
-            "order_ref": order_ref,
-            "amount_cents": amt,
-            "confirmed_at": t,
-            "activation": activation,
-            "delivered": True,
-            "buyer_id": order["buyer_id"],
-            "book_key": order["book_key"],
-        }
-    except Exception:
-        try:
-            con.rollback()
-        except Exception:
-            pass
-        raise
-    finally:
-        con.close()
+                  act_secret: str = "", *, conn=None) -> Dict[str, Any]:
+    """复用确认事务。在线单只交付 v2 码，旧单仍按原算法交付。"""
+    import ebook_orders
+    import activation_v2
+    import order_events
+    with _transaction(db_path, conn) as con:
+        row = con.execute("SELECT * FROM pay_confirm WHERE order_ref=?", (order_ref,)).fetchone()
+        if not row or row["rejected_at"]:
+            raise PayQRError("没有可确认的收款记录")
+        if row["confirmed_at"]:
+            return {"ok": True, "already": True, "delivered": False,
+                    "confirmed_at": row["confirmed_at"]}
+        amt = amount_cents if amount_cents is not None else row["amount_cents"]
+        if not ebook_orders.valid_amount(amt):
+            raise PayQRError("金额必须为正整数分")
+        t = ebook_orders.now_text()
+        tables = {item[1] for item in con.execute("PRAGMA table_list") if item[2] == "table"}
+        if "orders" not in tables:
+            raise PayQRError("缺订单库，不可确认")
+        order = con.execute("SELECT * FROM orders WHERE order_ref=?", (order_ref,)).fetchone()
+        if not order or order["status"] != "unpaid" or amt != order["amount_cents"]:
+            raise PayQRError("订单状态或金额不符")
+        online = None
+        if "online_orders" in tables:
+            online = con.execute("SELECT * FROM online_orders WHERE order_ref=?", (order_ref,)).fetchone()
+        activation = order["activation"]
+        if not online and not activation:
+            if not act_secret.strip() or act_secret == "__UNSET__":
+                raise PayQRError("旧书发码密钥未配置")
+            activation = ebook_orders.make_activation(order["buyer_id"], order["book_key"], act_secret)
+        con.execute("""UPDATE pay_confirm SET confirmed_at=?, reviewer=?, amount_cents=?
+                       WHERE order_ref=?""", (t, reviewer[:64], amt, order_ref))
+        con.execute("UPDATE orders SET status='paid', activation=?, paid_at=? WHERE order_ref=?",
+                    (activation, t, order_ref))
+        if online:
+            key = activation_v2.load_key(ebook_orders.required_env("EBOOK_V2_KEY"))
+            activation = activation_v2.issue_v2(con, order_ref, key, edition=online["edition"],
+                                                kid=os.environ.get("EBOOK_V2_KID", "v1"))
+            event_key = order_events.key("manual", "qr", "sale", order_ref)
+            order_events.enqueue(con, event_key, order_ref, "sale", order_ref, amt, int(time.time()))
+            # 后台持有分销事务，同步记佣。独立调用由补偿扫描处理。
+            if conn is not None:
+                order_events.complete(con, event_key)
+        return {"ok": True, "order_ref": order_ref, "amount_cents": amt,
+                "confirmed_at": t, "activation": activation, "delivered": True,
+                "buyer_id": order["buyer_id"], "book_key": order["book_key"]}
 
 
 def sync_order_status(db_path: str, order_ref: str, status: str = "paid") -> Dict[str, Any]:
@@ -445,7 +412,8 @@ def sync_order_status(db_path: str, order_ref: str, status: str = "paid") -> Dic
         if not has:
             return {"ok": False, "skipped_reason": "no_orders_table"}
         cur = con.execute(
-            "UPDATE orders SET status=? WHERE order_ref=?", (status, order_ref)
+            "UPDATE orders SET status=? WHERE order_ref=? AND status='unpaid' "
+            "AND activation<>'' AND refunded_at IS NULL", (status, order_ref)
         )
         con.commit()
         if cur.rowcount == 0:

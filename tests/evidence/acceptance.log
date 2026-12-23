@@ -1,0 +1,14 @@
+2026-12-23T03:34:37+00:00
+baseline.sha256  7c7f6a420c939d1ae0b0797cf38eb0e2f2e5a418563eb381ea2784a52c627d29
+candidate.sha256 4401970748634c47c0c58f13f58982514dd6bc08969bd47c573f00e455b6f9cf
+tests.sha256     c443f6f34d22b2f68a79664f15cd25e636e50259827199ad1644a54158d1a813
+age absent
+nginx absent
+node present
+PASS py_compile 63/63
+PASS baseline check venv/bin/python run_tests.py 7/10 exit=1
+FAIL baseline check python3 run_tests.py 7/10 exit=1
+PASS ebook_stat_server --selftest 79/79 exit=0
+PASS settle_daemon --selftest 12/12 exit=0
+FAIL unittest 35 tests exit=1
+PASS source stable during run

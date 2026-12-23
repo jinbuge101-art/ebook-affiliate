@@ -27,7 +27,7 @@ ebook_affiliate.py
     python ebook_affiliate.py --db aff.db convert --order O001 --buyer u123 --amount 9900
     python ebook_affiliate.py --db aff.db release --order O001
     python ebook_affiliate.py --db aff.db balance --code alice
-    python ebook_affiliate.py --db aff.db payout --code alice --amount 2000
+    python ebook_affiliate.py --db aff.db payout --code alice --amount 2000 --request-id R1 --destination-ref D1
     python ebook_affiliate.py --db aff.db overview
     python ebook_affiliate.py --db aff.db selftest
 
@@ -96,7 +96,7 @@ TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 VALID_REFERRAL_SOURCES = frozenset({"link", "manual", "import"})
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 # ============================================================================
@@ -508,6 +508,59 @@ SCHEMA_STATEMENTS = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS payout_requests (
+        payout_id TEXT PRIMARY KEY REFERENCES payouts(id),
+        affiliate_id TEXT NOT NULL REFERENCES affiliates(id),
+        request_id TEXT NOT NULL,
+        destination_ref TEXT NOT NULL,
+        UNIQUE(affiliate_id, request_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS payout_dispatch (
+        payout_id TEXT PRIMARY KEY REFERENCES payouts(id),
+        channel TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('in_flight','paid','failed')),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS refund_events (
+        refund_key TEXT PRIMARY KEY NOT NULL,
+        conversion_id TEXT NOT NULL REFERENCES conversions(id),
+        amount_cents INTEGER NOT NULL CHECK(typeof(amount_cents)='integer' AND amount_cents>0),
+        currency TEXT NOT NULL CHECK(currency='CNY'),
+        status TEXT NOT NULL CHECK(status IN ('void','review')),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_refund_conversion ON refund_events(conversion_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS refund_receivable (
+        refund_key TEXT NOT NULL REFERENCES refund_events(refund_key),
+        payout_id TEXT NOT NULL,
+        commission_id TEXT NOT NULL,
+        due_cents INTEGER NOT NULL CHECK(typeof(due_cents)='integer' AND due_cents>0),
+        status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','settled','waived')),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(refund_key,payout_id,commission_id),
+        UNIQUE(payout_id,commission_id),
+        FOREIGN KEY(payout_id,commission_id)
+            REFERENCES payout_allocations(payout_id,commission_id)
+    )
+    """,
+    """
+    CREATE VIEW IF NOT EXISTS commission_funds AS
+    SELECT c.*,
+        CASE WHEN v.status='void' THEN c.paid_cents+c.reserved_cents
+             ELSE c.amount_cents END AS effective_cents,
+        EXISTS(SELECT 1 FROM refund_events r WHERE r.conversion_id=c.conversion_id)
+            AS blocked
+    FROM commissions c JOIN conversions v ON v.id=c.conversion_id
+    """,
+    """
     CREATE TABLE IF NOT EXISTS audit_log (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         entity      TEXT NOT NULL,
@@ -783,7 +836,7 @@ class AffiliateEngine:
                 "PRAGMA user_version"
             ).fetchone()[0]
 
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise AffiliateError(
                     "unsupported_schema",
                     "数据库版本与当前程序不兼容",
@@ -796,8 +849,11 @@ class AffiliateEngine:
             for statement in SCHEMA_STATEMENTS:
                 self._conn.execute(statement)
 
+            import ops_audit
+            ops_audit.init_schema(self._conn, "affiliate")
+
             # 固定静态版本号，不拼接任何外部输入。
-            self._conn.execute("PRAGMA user_version = 1")
+            self._conn.execute("PRAGMA user_version = 2")
 
     def init(self) -> dict[str, Any]:
         """数据库在构造时自动初始化，此方法返回初始化信息。"""
@@ -1935,6 +1991,24 @@ class AffiliateEngine:
         return [dict(row) for row in rows]
 
     @write_transaction
+    def release_due(self, order_ref: str, cutoff_utc: int, hold_seconds: int,
+                    refund_seconds: int) -> dict[str, Any]:
+        """自动释放使用固定 UTC 秒截点和两个显式配置的窗口。"""
+        cutoff = require_integer(cutoff_utc, "cutoff_utc", minimum=0)
+        window = max(require_integer(hold_seconds, "hold_seconds", minimum=0),
+                     require_integer(refund_seconds, "refund_seconds", minimum=0))
+        conversion = self._require_conversion(order_ref)
+        paid = datetime.strptime(conversion["occurred_at"], TIME_FORMAT).replace(tzinfo=BEIJING_TZ)
+        if cutoff < int(paid.timestamp()) + window or self._has_refund(conversion["id"]):
+            return {"order_ref": order_ref, "released_count": 0, "released_cents": 0}
+        return self._release_commissions(conversion)
+
+    def _has_refund(self, conversion_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM refund_events WHERE conversion_id=?", (conversion_id,)
+        ).fetchone() is not None
+
+    @write_transaction
     def release_commissions(
         self,
         order_ref: str,
@@ -1945,8 +2019,11 @@ class AffiliateEngine:
         应由可信结算任务在退款观察期结束后调用。
         重复释放不会重复增加余额。
         """
-        conversion = self._require_conversion(order_ref)
+        return self._release_commissions(self._require_conversion(order_ref))
 
+    def _release_commissions(self, conversion: sqlite3.Row) -> dict[str, Any]:
+        if self._has_refund(conversion["id"]):
+            raise AffiliateError("refund_blocked", "退款订单停止释放")
         if conversion["status"] == "void":
             raise AffiliateError(
                 "conversion_void",
@@ -2021,6 +2098,8 @@ class AffiliateEngine:
         """
         conversion = self._require_conversion(order_ref)
         reason = require_text(reason, "reason", max_length=2000)
+        if self._has_refund(conversion["id"]) and conversion["status"] != "void":
+            raise AffiliateError("refund_blocked", "部分退款待复核")
 
         if conversion["status"] == "void":
             return {
@@ -2164,6 +2243,102 @@ class AffiliateEngine:
             "rejected_payout_ids": rejected_ids,
         }
 
+    @write_transaction
+    def apply_refund(self, order_ref: str, refund_key: str, amount_cents: int,
+                     currency: str = "CNY") -> dict[str, Any]:
+        """仅供已验真渠道或后台二次确认调用。分笔退款整体挂起，禁止推断分摊。"""
+        v = self._require_conversion(order_ref)
+        key = require_text(refund_key, "refund_key", max_length=2048)
+        require_integer(amount_cents, "amount_cents", minimum=1)
+        if currency != v["currency"] or currency != "CNY":
+            raise AffiliateError("refund_currency", "币种不匹配")
+        old = self._conn.execute("SELECT * FROM refund_events WHERE refund_key=?", (key,)).fetchone()
+        if old:
+            if old["conversion_id"] != v["id"] or old["amount_cents"] != amount_cents:
+                raise AffiliateError("refund_conflict", "退款号与业务字段冲突")
+            return {"status": old["status"], "duplicate": True}
+
+        prior = self._conn.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM refund_events WHERE conversion_id=?",
+            (v["id"],)
+        ).fetchone()[0]
+        if v["status"] != "active" or prior + amount_cents > v["amount_cents"]:
+            raise AffiliateError("refund_limit", "重复撤销或累计退款超限")
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='affiliate_debts'"
+        ).fetchone() and self._conn.execute(
+            "SELECT 1 FROM affiliate_debts WHERE source_order=?", (order_ref,)
+        ).fetchone():
+            raise AffiliateError("legacy_debt", "存量欠款须人工对账")
+
+        at = now_beijing()
+        status = "void" if amount_cents == v["amount_cents"] else "review"
+        self._conn.execute(
+            "INSERT INTO refund_events VALUES(?,?,?,?,?,?)",
+            (key, v["id"], amount_cents, currency, status, at)
+        )
+        self._audit("conversion", v["id"], "refund", {
+            "amount_cents": amount_cents, "status": status
+        }, at)
+        if status == "void":
+            # 未派发的整笔申请取消。旧版已批订单没有派发记录，保留冻结等人工查单。
+            cancellable = self._conn.execute("""
+                SELECT DISTINCT p.* FROM payouts p
+                JOIN payout_allocations a ON a.payout_id=p.id
+                JOIN commissions c ON c.id=a.commission_id
+                LEFT JOIN payout_requests r ON r.payout_id=p.id
+                LEFT JOIN payout_dispatch d ON d.payout_id=p.id
+                WHERE c.conversion_id=? AND d.payout_id IS NULL
+                  AND (p.status='requested' OR (p.status='approved' AND r.payout_id IS NOT NULL))
+            """, (v["id"],)).fetchall()
+            for payout in cancellable:
+                self._reject_payout_internal(payout, "全额退款，未派发", at)
+            self._conn.execute("""
+                UPDATE conversions SET status='void', voided_at=?, void_reason='refund'
+                WHERE id=?
+            """, (at, v["id"]))
+            self._finish_refund(v["id"], at)
+        return {"status": status, "duplicate": False}
+
+    def _finish_refund(self, conversion_id: str, at: str) -> None:
+        """退款和查单共用。只按实付分配记账，已付、在途和剩余作废金额分开计算。"""
+        refund = self._conn.execute(
+            "SELECT refund_key FROM refund_events WHERE conversion_id=? AND status='void'",
+            (conversion_id,)
+        ).fetchone()
+        if not refund:
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM commissions WHERE conversion_id=?", (conversion_id,)
+        ).fetchall()
+        for c in rows:
+            allocations = self._conn.execute("""
+                SELECT a.amount_cents, p.id, p.status, p.payment_ref, p.affiliate_id
+                FROM payout_allocations a JOIN payouts p ON p.id=a.payout_id
+                WHERE a.commission_id=? AND p.status!='rejected'
+            """, (c["id"],)).fetchall()
+            paid = [a for a in allocations if a["status"] == "paid"]
+            if (sum(a["amount_cents"] for a in paid) != c["paid_cents"]
+                    or sum(a["amount_cents"] for a in allocations) != c["paid_cents"] + c["reserved_cents"]
+                    or any(a["affiliate_id"] != c["affiliate_id"] for a in allocations)
+                    or any(not a["payment_ref"] for a in paid)):
+                raise AffiliateError("ledger_inconsistent", "分配无法追溯，请人工复核")
+            for a in paid:
+                inserted = self._conn.execute("""
+                    INSERT INTO refund_receivable
+                    (refund_key,payout_id,commission_id,due_cents,created_at) VALUES(?,?,?,?,?)
+                    ON CONFLICT(refund_key,payout_id,commission_id) DO NOTHING
+                """, (refund["refund_key"], a["id"], c["id"], a["amount_cents"], at))
+                if inserted.rowcount:
+                    self._audit("commission", c["id"], "due", {
+                        "payout_id": a["id"], "amount_cents": a["amount_cents"]
+                    }, at)
+            if c["status"] != "void" and not (c["reserved_cents"] or c["paid_cents"]):
+                self._conn.execute(
+                    "UPDATE commissions SET status='void',voided_at=? WHERE id=?", (at, c["id"])
+                )
+                self._audit("commission", c["id"], "void", {"amount_cents": c["amount_cents"]}, at)
+
     # ========================================================================
     # 余额与提现
     # ========================================================================
@@ -2176,18 +2351,18 @@ class AffiliateEngine:
             """
             SELECT
                 COALESCE(SUM(
-                    CASE WHEN status = 'pending'
-                         THEN amount_cents ELSE 0 END
+                    CASE WHEN status = 'pending' OR blocked
+                         THEN effective_cents - paid_cents - reserved_cents ELSE 0 END
                 ), 0) AS unreleased,
                 COALESCE(SUM(
-                    CASE WHEN status = 'available'
-                         THEN amount_cents - paid_cents - reserved_cents
+                    CASE WHEN status = 'available' AND NOT blocked
+                         THEN effective_cents - paid_cents - reserved_cents
                          ELSE 0 END
                 ), 0) AS available,
                 COALESCE(SUM(reserved_cents), 0) AS frozen,
                 COALESCE(SUM(paid_cents), 0) AS paid,
-                COALESCE(SUM(amount_cents), 0) AS total
-            FROM commissions
+                COALESCE(SUM(effective_cents), 0) AS total
+            FROM commission_funds
             WHERE affiliate_id = ?
               AND status <> 'void'
             """,
@@ -2334,6 +2509,9 @@ class AffiliateEngine:
         affiliate_code: str,
         amount_cents: int,
         note: str = "",
+        *,
+        request_id: str | None = None,
+        destination_ref: str | None = None,
     ) -> dict[str, Any]:
         """
         申请提现并冻结可用余额。
@@ -2356,6 +2534,20 @@ class AffiliateEngine:
                 "invalid_amount",
                 "提现金额必须是正整数分",
             )
+
+        # 旧调用没有请求号，仍按单次申请处理。新接入方重试须携带原请求号。
+        request_id = new_id("req") if request_id is None else require_text(request_id, "request_id")
+        destination_ref = (affiliate["id"] if destination_ref is None
+                           else require_text(destination_ref, "destination_ref"))
+        previous = self._conn.execute("""
+            SELECT r.destination_ref, r.payout_id, p.amount_cents
+            FROM payout_requests r JOIN payouts p ON p.id=r.payout_id
+            WHERE r.affiliate_id=? AND r.request_id=?
+        """, (affiliate["id"], request_id)).fetchone()
+        if previous:
+            if previous["amount_cents"] != amount_cents or previous["destination_ref"] != destination_ref:
+                raise AffiliateError("request_conflict", "提现请求号与金额或目的地冲突")
+            return dict(self._require_payout(previous["payout_id"]))
 
         if amount_cents < self._min_payout_cents:
             raise AffiliateError(
@@ -2403,12 +2595,16 @@ class AffiliateEngine:
             ),
         )
 
+        self._conn.execute(
+            "INSERT INTO payout_requests VALUES(?,?,?,?)",
+            (payout_id, affiliate["id"], request_id, destination_ref)
+        )
         rows = self._conn.execute(
             """
             SELECT *
-            FROM commissions
+            FROM commission_funds
             WHERE affiliate_id = ?
-              AND status = 'available'
+              AND NOT blocked AND status = 'available'
               AND amount_cents - paid_cents - reserved_cents > 0
             ORDER BY released_at ASC, created_at ASC, id ASC
             """,
@@ -2501,6 +2697,88 @@ class AffiliateEngine:
 
         return dict(self._require_payout(payout_id))
 
+    def _ensure_payable(self, payout: sqlite3.Row) -> None:
+        if not self._affiliate_by_id(payout["affiliate_id"])["is_active"]:
+            raise AffiliateError("affiliate_inactive", "收款方已停用")
+        if self._conn.execute("""
+            SELECT 1 FROM payout_allocations a JOIN commission_funds c ON c.id=a.commission_id
+            WHERE a.payout_id=? AND c.blocked
+        """, (payout["id"],)).fetchone():
+            raise AffiliateError("refund_blocked", "退款订单停止出款")
+
+    def _ensure_no_dispatch(self, payout_id: str) -> None:
+        if self._conn.execute("""
+            SELECT 1 FROM payout_dispatch WHERE payout_id=? AND status='in_flight'
+        """, (payout_id,)).fetchone():
+            raise AffiliateError("payout_in_progress", "出款结果未知，须先查单")
+
+    @write_transaction
+    def claim_dispatch(self, payout_id: str, channel: str) -> dict[str, Any]:
+        """已审核出款仅一次返回 send=True。提交后才允许适配器发送，重试按原号查单。"""
+        payout = self._require_payout(payout_id)
+        channel = require_text(channel, "channel")
+        request = self._conn.execute("""
+            SELECT r.destination_ref, d.channel, d.status FROM payout_requests r
+            LEFT JOIN payout_dispatch d USING(payout_id) WHERE r.payout_id=?
+        """, (payout["id"],)).fetchone()
+        if not request:
+            raise AffiliateError("legacy_payout", "历史提现请人工查单")
+        intent = {"payout_id": payout["id"], "channel": channel, "currency": "CNY",
+                  "amount_cents": payout["amount_cents"], "destination_ref": request["destination_ref"]}
+        if request["channel"] is not None:
+            if request["channel"] != channel:
+                raise AffiliateError("channel_conflict", "不得跨渠道重试")
+            return {"send": False, "status": request["status"], "intent": intent}
+        if payout["status"] != "approved":
+            raise AffiliateError("invalid_payout_status", "仅允许派发已批提现")
+        self._validate_payout_allocations(payout)
+        self._ensure_payable(payout)
+        self._conn.execute(
+            "INSERT INTO payout_dispatch VALUES(?,?,'in_flight',?)",
+            (payout["id"], channel, now_beijing())
+        )
+        self._audit("payout", payout["id"], "dispatch", {"amount_cents": payout["amount_cents"]})
+        return {"send": True, "status": "in_flight", "intent": intent}
+
+    @write_transaction
+    def resolve_dispatch(self, payout_id: str, *, channel: str, destination_ref: str,
+                         currency: str, amount_cents: int, status: str,
+                         payment_ref: str | None = None) -> dict[str, Any]:
+        """仅接收可信适配器核验过的结果。failed 必须是确定未付款的终态。"""
+        payout = self._require_payout(payout_id)
+        dispatch = self._conn.execute("""
+            SELECT d.*, r.destination_ref FROM payout_dispatch d
+            JOIN payout_requests r USING(payout_id) WHERE d.payout_id=?
+        """, (payout["id"],)).fetchone()
+        if (not dispatch or dispatch["channel"] != channel or currency != "CNY"
+                or dispatch["destination_ref"] != destination_ref
+                or type(amount_cents) is not int or payout["amount_cents"] != amount_cents
+                or status not in ("unknown", "paid", "failed")
+                or (status != "paid" and payment_ref is not None)):
+            raise AffiliateError("result_conflict", "查单结果与提现不符")
+        if dispatch["status"] != "in_flight":
+            if dispatch["status"] != status or payout["payment_ref"] != payment_ref:
+                raise AffiliateError("result_conflict", "查单终态冲突")
+            return dict(payout)
+        if status == "unknown":
+            return dict(payout)
+        if status == "paid":
+            result = self._mark_paid(payout, require_text(payment_ref, "payment_ref"))
+        else:
+            result = self._reject_payout_internal(payout, "查单确认未付", now_beijing())
+        self._conn.execute("UPDATE payout_dispatch SET status=? WHERE payout_id=?",
+                           (status, payout["id"]))
+        self._finish_payout_refunds(payout["id"])
+        return result
+
+    def _finish_payout_refunds(self, payout_id: str) -> None:
+        rows = self._conn.execute("""
+            SELECT DISTINCT c.conversion_id FROM commissions c
+            JOIN payout_allocations a ON a.commission_id=c.id WHERE a.payout_id=?
+        """, (payout_id,)).fetchall()
+        for row in rows:
+            self._finish_refund(row["conversion_id"], now_beijing())
+
     @write_transaction
     def approve_payout(
         self,
@@ -2519,6 +2797,7 @@ class AffiliateEngine:
             )
 
         self._validate_payout_allocations(payout)
+        self._ensure_payable(payout)
 
         at = now_beijing()
 
@@ -2644,11 +2923,10 @@ class AffiliateEngine:
         payout = self._require_payout(payout_id)
         reason = require_text(reason, "reason", max_length=2000)
 
-        return self._reject_payout_internal(
-            payout,
-            reason,
-            now_beijing(),
-        )
+        self._ensure_no_dispatch(payout["id"])
+        result = self._reject_payout_internal(payout, reason, now_beijing())
+        self._finish_payout_refunds(payout["id"])
+        return result
 
     @write_transaction
     def mark_payout_paid(
@@ -2664,7 +2942,12 @@ class AffiliateEngine:
         """
         payout = self._require_payout(payout_id)
         payment_ref = require_text(payment_ref, "payment_ref")
+        self._ensure_no_dispatch(payout["id"])
+        if payout["status"] == "approved":
+            self._ensure_payable(payout)
+        return self._mark_paid(payout, payment_ref)
 
+    def _mark_paid(self, payout: sqlite3.Row, payment_ref: str) -> dict[str, Any]:
         if payout["status"] == "paid":
             if payout["payment_ref"] == payment_ref:
                 return dict(payout)
@@ -2877,8 +3160,8 @@ class AffiliateEngine:
             SELECT
                 level,
                 COUNT(DISTINCT conversion_id) AS order_count,
-                COALESCE(SUM(amount_cents), 0) AS amount_cents
-            FROM commissions
+                COALESCE(SUM(effective_cents), 0) AS amount_cents
+            FROM commission_funds
             WHERE affiliate_id = ?
               AND status <> 'void'
             GROUP BY level
@@ -3051,15 +3334,15 @@ class AffiliateEngine:
             SELECT
                 COALESCE(SUM(
                     CASE WHEN status <> 'void'
-                         THEN amount_cents ELSE 0 END
+                         THEN effective_cents ELSE 0 END
                 ), 0) AS total_commission_cents,
                 COALESCE(SUM(
-                    CASE WHEN status = 'pending'
-                         THEN amount_cents ELSE 0 END
+                    CASE WHEN status = 'pending' OR blocked
+                         THEN effective_cents - paid_cents - reserved_cents ELSE 0 END
                 ), 0) AS unreleased_cents,
                 COALESCE(SUM(
-                    CASE WHEN status = 'available'
-                         THEN amount_cents - paid_cents - reserved_cents
+                    CASE WHEN status = 'available' AND NOT blocked
+                         THEN effective_cents - paid_cents - reserved_cents
                          ELSE 0 END
                 ), 0) AS available_cents,
                 COALESCE(SUM(reserved_cents), 0) AS frozen_cents,
@@ -3068,7 +3351,7 @@ class AffiliateEngine:
                     CASE WHEN status = 'void'
                          THEN amount_cents ELSE 0 END
                 ), 0) AS void_commission_cents
-            FROM commissions
+            FROM commission_funds
             """
         ).fetchone()
 
@@ -3099,10 +3382,10 @@ class AffiliateEngine:
                 a.name,
                 a.is_active,
                 COUNT(DISTINCT c.conversion_id) AS order_count,
-                COALESCE(SUM(c.amount_cents), 0)
+                COALESCE(SUM(c.effective_cents), 0)
                     AS total_commission_cents
             FROM affiliates AS a
-            LEFT JOIN commissions AS c
+            LEFT JOIN commission_funds AS c
                 ON c.affiliate_id = a.id
                AND c.status <> 'void'
             GROUP BY a.id, a.code, a.name, a.is_active
@@ -4659,6 +4942,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="提现金额，单位为分",
     )
     payout.add_argument("--note", default="")
+    payout.add_argument("--request-id", required=True)
+    payout.add_argument("--destination-ref", required=True)
 
     approve = subparsers.add_parser(
         "approve",
@@ -4846,6 +5131,7 @@ def execute_command(
             args.code,
             args.amount,
             args.note,
+            request_id=args.request_id, destination_ref=args.destination_ref,
         )
 
     if command == "approve":

@@ -26,6 +26,7 @@ import ebook_orders
 
 # 新增能力模块（每个都能独立自检）
 import admin_security as sec
+import admin_guard as guard
 import admin_ops as ops
 import admin_payments as pay
 import pay_qr
@@ -178,6 +179,9 @@ class AdminDB:
                 fail_cnt    INTEGER DEFAULT 0
             )
         """)
+        import ops_audit
+        guard.install(conn)
+        ops_audit.init_schema(conn, "admin")
         # 初始化默认值
         now = now_str()
         for k, v in DEFAULT_RATES.items():
@@ -473,11 +477,17 @@ def record_login_success(client_ip):
         _login_attempts.pop(client_ip, None)
 
 
-def create_token():
+def create_token(*, pre=False):
     """创建 token，返回 token 字符串"""
     token = secrets.token_urlsafe(32)
     with _token_lock:
-        _tokens[token] = {"expires": time.time() + TOKEN_TTL_SECONDS}
+        now = time.time()
+        for key in [k for k, r in _tokens.items() if r["expires"] <= now]:
+            del _tokens[key]
+        if pre and sum(bool(r.get("pre")) for r in _tokens.values()) >= 1024:
+            raise guard.Denied("请稍后重试", 429)
+        _tokens[token] = {"expires": now + (300 if pre else TOKEN_TTL_SECONDS),
+                          "pre": pre, "csrf": secrets.token_urlsafe(32)}
     return token
 
 
@@ -487,9 +497,9 @@ def verify_token(token):
         return False
     with _token_lock:
         rec = _tokens.get(token)
-        if rec is None:
+        if rec is None or rec.get("pre"):
             return False
-        if time.time() > rec["expires"]:
+        if time.time() >= rec["expires"]:
             del _tokens[token]
             return False
         # 续期：每次访问续 30 分钟
@@ -509,6 +519,7 @@ def clean_expired_tokens():
 # ============ JSON 响应辅助 ============
 def security_headers(handler):
     """统一安全响应头。后台只在本机/内网用，但防点击劫持和嗅探是零成本的。"""
+    handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("X-Frame-Options", "DENY")
     handler.send_header("Referrer-Policy", "no-referrer")
@@ -568,12 +579,18 @@ def read_body(handler):
     # 先看长度再读，避免被一个 5MB 慢请求把单线程后台卡死
     if length > MAX_BODY_BYTES:
         raise BodyTooLarge(length)
-    body = handler.rfile.read(length).decode("utf-8", "replace")
     try:
-        parsed = json.loads(body)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        body = handler.rfile.read(length)
+        if len(body) != length:
+            raise ValueError
+        parsed = json.loads(body.decode("utf-8"), object_pairs_hook=ebook_orders.reject_duplicate_keys,
+                            parse_constant=ebook_orders.reject_json_number,
+                            parse_float=ebook_orders.reject_json_number)
+        if not isinstance(parsed, dict):
+            raise ValueError
+        return parsed
+    except (ValueError, ebook_orders.APIError):
+        raise guard.Denied("JSON 格式错误", 400) from None
 
 
 class BodyTooLarge(Exception):
@@ -619,13 +636,11 @@ class AdminHandler(BaseHTTPRequestHandler):
     orders_db_path = ""
     admin_password = ""
 
+    admin_origin = "https://127.0.0.1:8902"
+
     def log_message(self, fmt, *args):
-        # 覆盖默认日志，避免输出密码
-        msg = fmt % args
-        # 简单过滤：如果包含 login 或 password 就不打印 body
-        if "login" in msg.lower() or "password" in msg.lower():
-            return
-        print(f"[{now_str()}] {self.client_address[0]} {msg}")
+        # Do not log request lines, query strings, credentials or exception data.
+        pass
 
     def setup(self):
         super().setup()
@@ -638,14 +653,19 @@ class AdminHandler(BaseHTTPRequestHandler):
         # 统一异常兜底：任何 handler 抛异常都必须返回 JSON 500，
         # 而不是让 http.server 断开连接（否则前端只看到 RemoteDisconnected）
         try:
+            guard.check_transport(self, TRUSTED_PROXIES)
             self._do_GET()
+        except guard.Denied as exc:
+            self.send_json(exc.status, {"ok": False, "error": str(exc)})
+        except BodyTooLarge:
+            self.send_json(413, {"ok": False, "error": "请求过大"})
         except AffiliateError as e:
             self.send_json(400, {"ok": False, "error": e.code, "message": str(e)})
         except Exception as e:
             self.log_message("GET %s 异常: %s: %s", self.path, type(e).__name__, e)
             try:
                 self.send_json(500, {"ok": False, "error": "internal_error",
-                                     "message": f"{type(e).__name__}: {e}"})
+                                     "message": "请求处理失败"})
             except Exception:
                 pass
 
@@ -719,21 +739,46 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         # 同 do_GET：统一异常兜底，避免 http.server 直接断连接
         try:
+            guard.check_transport(self, TRUSTED_PROXIES)
             self._do_POST()
+        except guard.Denied as exc:
+            self.send_json(exc.status, {"ok": False, "error": str(exc)})
+        except BodyTooLarge:
+            self.send_json(413, {"ok": False, "error": "请求过大"})
         except AffiliateError as e:
             self.send_json(400, {"ok": False, "error": e.code, "message": str(e)})
         except Exception as e:
             self.log_message("POST %s 异常: %s: %s", self.path, type(e).__name__, e)
             try:
                 self.send_json(500, {"ok": False, "error": "internal_error",
-                                     "message": f"{type(e).__name__}: {e}"})
+                                     "message": "请求处理失败"})
             except Exception:
                 pass
 
     def _do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        with _token_lock:
+            rec = _tokens.get(self._read_token())
+            if not rec or time.time() >= rec["expires"] or rec["pre"] != (path == "/api/login"):
+                raise guard.Denied()
+            guard.check_write(self, rec)
         body = read_body(self)
+        if guard.FUNDS.fullmatch(path):
+            ip = get_client_ip(self)
+            confirming = "X-Confirm-Ticket" in self.headers
+            if confirming and not check_login_rate_limit(ip)[0]:
+                raise guard.Denied("尝试过于频繁", 429)
+            try:
+                status, payload = guard.funds(self, path, body, mask_secrets, self._apply_funds)
+            except guard.BadOTP:
+                record_login_fail(ip)
+                raise
+            except (ValueError, KeyError, TypeError, pay_qr.PayQRError, ebook_orders.ConfigError):
+                raise guard.Denied("请检查提交的参数及配置", 400) from None
+            if confirming:
+                record_login_success(ip)
+            return self.send_json(status, payload)
 
         if path == "/api/logout":
             # 只清 Cookie 不够：服务端 token 不销毁的话，抓到的 token 照样能用。
@@ -743,7 +788,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     _tokens.pop(tok, None)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Set-Cookie", "token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", guard.cookie("", 0))
             security_headers(self)
             self.end_headers()
             self.wfile.write(b'{"ok": true}')
@@ -759,72 +804,18 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/affiliates":
             self.handle_api_affiliates_post(body)
             return
-        if path.startswith("/api/payouts/") and path.endswith("/approve"):
-            pid = path[len("/api/payouts/"):-len("/approve")]
-            self.handle_api_payout_approve(pid)
-            return
-        if path.startswith("/api/payouts/") and path.endswith("/reject"):
-            pid = path[len("/api/payouts/"):-len("/reject")]
-            self.handle_api_payout_reject(pid, body)
-            return
-        if path.startswith("/api/payouts/") and path.endswith("/pay"):
-            pid = path[len("/api/payouts/"):-len("/pay")]
-            self.handle_api_payout_pay(pid, body)
-            return
-        if path == "/api/orders/manual":
-            self.handle_api_order_manual(body)
-            return
-        if path.startswith("/api/orders/") and path.endswith("/refund"):
-            ref = path[len("/api/orders/"):-len("/refund")]
-            self.handle_api_order_refund(ref, body)
-            return
-        if path == "/api/settings":
-            self.handle_api_settings_post(body)
-            return
-
-        # ---- 收款码直收 ----
-        if path == "/api/payqr/save":
-            self.handle_api_payqr_save(body)
-            return
-        if path == "/api/payqr/delete":
-            self.handle_api_payqr_delete(body)
-            return
-        if path == "/api/payqr/confirm":
-            self.handle_api_payqr_confirm(body)
-            return
-        if path == "/api/payqr/reject":
-            self.handle_api_payqr_reject(body)
-            return
         if path == "/api/settings/test-pay":
             self.handle_api_test_pay(body)
             return
 
-        # ---- 新增：备份 / 恢复 / 2FA / 邮件 / 退款追回 ----
+        # ---- 备份、邮件、退款预览 ----
         if path == "/api/backups/create":
             self.handle_api_backup_create(body)
             return
-        if path == "/api/backups/restore":
-            self.handle_api_backup_restore(body)
-            return
-        if path == "/api/security/2fa/setup":
-            self._body_otp = str((body or {}).get("otp", "") or "")
-            self.handle_api_2fa_setup()
-            return
-        if path == "/api/security/2fa/enable":
-            self.handle_api_2fa_enable(body)
-            return
-        if path == "/api/security/2fa/disable":
-            self.handle_api_2fa_disable(body)
-            return
-        if path == "/api/security/recovery-codes":
-            self.handle_api_recovery_codes(body)
-            return
+        if path in ("/api/backups/restore", "/api/security/recovery-codes") or path.startswith("/api/security/2fa/"):
+            raise guard.Denied("恢复和双因素绑定须在停机核身后本地操作")
         if path == "/api/settings/test-mail":
             self.handle_api_test_mail(body)
-            return
-        if path.startswith("/api/orders/") and path.endswith("/clawback"):
-            oref = unquote(path[len("/api/orders/"):-len("/clawback")])
-            self.handle_api_clawback(oref, body)
             return
         if path.startswith("/api/orders/") and path.endswith("/clawback/preview"):
             oref = unquote(path[len("/api/orders/"):-len("/clawback/preview")])
@@ -835,15 +826,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # ---------- 鉴权检查 ----------
     def _read_token(self):
-        """从 Cookie 或 Authorization 头取 token。Cookie 优先（浏览器路径）。"""
-        for part in self.headers.get("Cookie", "").split(";"):
-            part = part.strip()
-            if part.startswith("token="):
-                return unquote(part[len("token="):].strip())
-        auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer "):
-            return auth[7:]
-        return ""
+        return guard.read_cookie(self.headers)
 
     def _check_auth(self):
         return verify_token(self._read_token())
@@ -866,86 +849,88 @@ class AdminHandler(BaseHTTPRequestHandler):
         return True
 
     def _get_actor(self):
-        """当前操作人标识，简单用 token 前 8 位"""
-        token = self._read_token()
-        return token[:8] if token else "admin"
+        return ACCOUNT_KEY
 
-    # ---------- API 处理器 ----------
     def handle_api_login(self, body):
-        client_ip = get_client_ip(self)
-        ok, msg = check_login_rate_limit(client_ip)
+        ip = get_client_ip(self)
+        ok, msg = check_login_rate_limit(ip)
         if not ok:
-            json_response(self, {"error": msg, "code": "RATE_LIMITED"}, 429)
-            return
-
+            raise guard.Denied(msg, 429)
         password = body.get("password", "")
-        otp = str(body.get("otp", "") or "").strip()
-
-        # 密码校验：优先用哈希（支持历史明文自动兼容）
         stored = self.admin_db.get_setting("admin.password_hash") or self.admin_password
-        pwd_ok = sec.verify_password(password, stored)
-        if pwd_ok and sec.needs_rehash(stored):
-            # 老库是明文，登录成功顺手升级成哈希，下次就不用再存明文
-            try:
-                self.admin_db.set_setting("admin.password_hash",
-                                          sec.hash_password(password),
-                                          actor="system", ip=client_ip)
-            except Exception:                             # noqa: BLE001
-                pass
+        if not isinstance(password, str) or not sec.verify_password(password, stored):
+            record_login_fail(ip)
+            self.admin_db.add_audit("login_failed", {}, actor="anonymous", ip=ip)
+            raise guard.Denied("密码错误", 401)
+        fa = self.admin_db.get_2fa()
+        if not fa or not fa["enabled"]:
+            raise guard.Denied("请先在服务主机使用 --enroll-2fa 绑定验证器")
+        if not body.get("otp"):
+            return self.send_json(401, {"error": "请输入动态验证码", "need_2fa": True})
+        conn = self.admin_db._conn()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                guard.consume_otp(conn, body["otp"], int(time.time()))
+                if sec.needs_rehash(stored):
+                    conn.execute("""INSERT OR REPLACE INTO settings VALUES
+                                 ('admin.password_hash',?,?,'system')""",
+                                 (sec.hash_password(password), now_str()))
+                conn.execute("""INSERT INTO audit_log(action,details,actor,ip,created_at)
+                                VALUES ('login','{}','admin',?,?)""", (ip, now_str()))
+        except guard.BadOTP as exc:
+            record_login_fail(ip)
+            self.admin_db.add_audit("login_2fa_failed", {}, actor="anonymous", ip=ip)
+            return self.send_json(401, {"error": str(exc), "need_2fa": True})
+        with _token_lock:
+            old = _tokens.pop(self._read_token(), None)
+            if not old or not old["pre"] or old["expires"] <= time.time():
+                raise guard.Denied()
+        record_login_success(ip)
+        token = create_token()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Set-Cookie", guard.cookie(token, TOKEN_TTL_SECONDS))
+        security_headers(self)
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True, "expires_in": TOKEN_TTL_SECONDS}).encode())
 
-        if pwd_ok:
-            # 第二因子：密码对了还不够，必须过 TOTP（若已启用）
-            fa = self.admin_db.get_2fa()
-            if fa and fa.get("enabled"):
-                if not otp:
-                    json_response(self, {
-                        "error": "请输入动态验证码", "code": "NEED_2FA",
-                        "need_2fa": True,
-                    }, 401)
-                    return
-                passed = False
-                # 先试 TOTP 6 位码
-                if sec.verify_totp(fa["secret"], otp):
-                    passed = True
-                else:
-                    # 再试恢复码（一次性）
-                    passed = self.admin_db.consume_recovery_code(otp)
-                if not passed:
-                    record_login_fail(client_ip)
-                    self.admin_db.add_audit(
-                        "login_2fa_failed", {"reason": "验证码错误"},
-                        actor="anonymous", ip=client_ip)
-                    json_response(self, {
-                        "error": "验证码错误或已失效", "code": "INVALID_OTP",
-                        "need_2fa": True,
-                    }, 401)
-                    return
+    def _apply_funds(self, conn, path, body):
+        """Use the existing engine transaction and consume the ticket exactly once."""
+        engine = self.aff_engine
+        if path.startswith("/api/payouts/"):
+            pid, action = path.split("/")[3:]
+            if action == "approve":
+                return engine.approve_payout.__wrapped__(engine, pid)
+            if action == "reject":
+                return engine.reject_payout.__wrapped__(engine, pid, body.get("reason", ""))
+            if action == "pay":
+                return engine.mark_payout_paid.__wrapped__(engine, pid, body.get("payment_ref", ""))
+            raise guard.Denied()
+        if path != "/api/settings":
+            return guard.execute_order(engine, conn, path, body)
 
-            record_login_success(client_ip)
-            token = create_token()
-            # 安全：token 只通过 HttpOnly Cookie 下发，不返回给 JS。
-            # 这样即使页面被注入脚本，也读不到 token（防 XSS 窃取会话）。
-            # SameSite=Strict 阻断跨站请求携带 cookie（防 CSRF）。
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header(
-                "Set-Cookie",
-                "token=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict"
-                % (token, TOKEN_TTL_SECONDS),
-            )
-            self.end_headers()
-            self.wfile.write(
-                json.dumps({"ok": True, "expires_in": TOKEN_TTL_SECONDS}).encode("utf-8")
-            )
-        else:
-            record_login_fail(client_ip)
-            self.admin_db.add_audit(
-                "login_failed", {"reason": "密码错误"}, actor="anonymous", ip=client_ip)
-            json_response(self, {"error": "密码错误", "code": "INVALID_PASSWORD"}, 401)
-
-    # ============================================================
-    # 新增能力：备份 / 导出 / 2FA / 邮件 / 退款追回
-    # ============================================================
+        allowed = (set(DEFAULT_RATES) | SECRET_KEYS | {
+            "orders.public_url", "mail.smtp_host", "mail.smtp_port", "mail.sender",
+            "mail.notify_to", "mail.enabled", "mail.use_ssl"
+        }) - {"admin.password_hash"}
+        if (not body or set(body) - allowed
+                or any(type(v) not in (str, int) for v in body.values())):
+            raise guard.Denied("设置字段错误", 400)
+        changes = {k: str(v) for k,v in body.items() if k not in SECRET_KEYS or v not in ("", "****")}
+        current = dict(conn.execute("SELECT key,value FROM admin_guard.settings"))
+        ok, err = validate_settings({**current, **changes})
+        if not ok:
+            raise guard.Denied(err, 400)
+        for key, value in changes.items():
+            conn.execute("INSERT OR REPLACE INTO admin_guard.settings VALUES (?,?,?,'admin')",
+                         (key, value, now_str()))
+            details = {"key": key, "old_value": current.get(key, ""), "new_value": value}
+            if key in SECRET_KEYS or key.startswith("mail."):
+                details = {"key": key}
+            conn.execute("""INSERT INTO admin_guard.audit_log(action,details,actor,created_at)
+                            VALUES ('update_setting',?,'admin',?)""", (json.dumps(details), now_str()))
+        return {"saved": list(changes)}
 
     def _db_list(self):
         """当前在用的三个库路径。"""
@@ -1034,7 +1019,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         warn = [i for i in items if not i["ok"] and i["level"] == "warn"]
         json_response(self, {
             "ok": not bad,
-            "summary": ("一切就绪，可以开卖" if not bad and not warn else
+            "summary": ("配置检查完成，仍需上线验收" if not bad and not warn else
                         (f"{len(bad)} 项会挡住成交" if bad else f"{len(warn)} 项建议优化")),
             "items": items,
         })
@@ -1080,39 +1065,6 @@ class AdminHandler(BaseHTTPRequestHandler):
         n, pmsg = ops.prune_backups(bdir, keep=self.backup_keep)
         json_response(self, {"ok": True, "message": msg, "manifest": manifest,
                              "pruned": pmsg})
-
-    def handle_api_backup_restore(self, body):
-        if not self._require_auth():
-            return
-        path = str(body.get("path", "") or "")
-        if not path or not os.path.exists(path):
-            json_response(self, {"error": "备份路径不存在", "code": "BAD_PATH"}, 400)
-            return
-        # 只允许恢复 backup_dir 里面的路径，防止拿任意路径覆盖数据库
-        if self.backup_dir:
-            real_b = os.path.realpath(self.backup_dir)
-            real_p = os.path.realpath(path)
-            if not real_p.startswith(real_b):
-                json_response(self, {"error": "只能恢复备份目录内的文件",
-                                     "code": "PATH_FORBIDDEN"}, 403)
-                return
-        targets = {
-            "aff.db": self._db_list()[0],
-            "orders.db": self.orders_db_path,
-            "admin_settings.db": self.admin_db.db_path,
-        }
-        # 实际文件名可能不叫这三个，按真实 basename 建映射
-        targets = {os.path.basename(t): t for t in self._db_list()}
-        ok, msg = ops.restore_backup(path, targets,
-                                     safety_backup_dir=self.backup_dir)
-        self.admin_db.add_audit("backup_restore",
-                                {"path": path, "ok": ok, "message": msg},
-                                self._get_actor(), get_client_ip(self))
-        if not ok:
-            json_response(self, {"error": msg, "code": "RESTORE_FAILED"}, 400)
-            return
-        json_response(self, {"ok": True, "message": msg,
-                             "note": "数据已恢复，建议重启后台进程以重新加载数据库"})
 
     # ---------- CSV 导出 ----------
     def handle_api_export(self, qs):
@@ -1187,101 +1139,6 @@ class AdminHandler(BaseHTTPRequestHandler):
             "confirmed_at": (fa or {}).get("confirmed_at", ""),
         })
 
-    def handle_api_2fa_setup(self):
-        """生成新密钥和二维码。此时还没启用，需要用户输入一次正确验证码才启用。
-
-        安全约束：已经启用 2FA 时，必须先用当前 6 位码证明身份，才能重置密钥。
-        否则任何拿到会话的人（XSS / 未锁屏 / 会话劫持）都能一键把二因子关掉。
-        """
-        if not self._require_auth():
-            return
-        fa = self.admin_db.get_2fa()
-        if fa and fa.get("enabled"):
-            otp = str(self._body_otp or "").strip()
-            if not otp:
-                json_response(self, {
-                    "error": "2FA 已启用，重置密钥需要先输入当前动态验证码",
-                    "code": "OTP_REQUIRED", "need_otp": True,
-                }, 400)
-                return
-            if not sec.verify_totp(fa["secret"], otp):
-                json_response(self, {"error": "验证码不正确", "code": "INVALID_OTP"}, 400)
-                return
-        secret = sec.generate_totp_secret()
-        # 先存成未启用状态，等 enable 时再置 enabled=1
-        self.admin_db.set_2fa(secret, enabled=False)
-        uri = sec.totp_provisioning_uri(secret, "admin", "EbookAdmin")
-        png = sec.totp_qr_png(secret, "admin", "EbookAdmin")
-        import base64 as _b64
-        json_response(self, {
-            "secret": secret,
-            "otpauth_uri": uri,
-            "qr_png_base64": _b64.b64encode(png).decode() if png else "",
-            "hint": "用 Google Authenticator / 微软 Authenticator 扫码，"
-                    "然后输入 6 位验证码完成启用",
-        })
-
-    def handle_api_2fa_enable(self, body):
-        if not self._require_auth():
-            return
-        otp = str(body.get("otp", "") or "").strip()
-        fa = self.admin_db.get_2fa()
-        if not fa:
-            json_response(self, {"error": "请先调用 setup 生成密钥",
-                                 "code": "NO_SECRET"}, 400)
-            return
-        if not sec.verify_totp(fa["secret"], otp):
-            json_response(self, {"error": "验证码不正确，请检查手机时间是否准确",
-                                 "code": "INVALID_OTP"}, 400)
-            return
-        codes = sec.generate_recovery_codes(8)
-        hashed = ",".join(sec.hash_recovery_code(c) for c in codes)
-        self.admin_db.set_2fa(fa["secret"], enabled=True, recovery=hashed)
-        self.admin_db.add_audit("2fa_enabled", {}, self._get_actor(), get_client_ip(self))
-        # 明文恢复码只在这里返回一次，之后库里只有哈希
-        json_response(self, {
-            "ok": True, "recovery_codes": codes,
-            "warning": "这些恢复码只显示这一次，请立即保存到安全的地方",
-        })
-
-    def handle_api_2fa_disable(self, body):
-        if not self._require_auth():
-            return
-        otp = str(body.get("otp", "") or "").strip()
-        password = str(body.get("password", "") or "")
-        # 关闭 2FA 是高风险操作：必须同时给对密码和当前验证码
-        stored = self.admin_db.get_setting("admin.password_hash") or self.admin_password
-        if not sec.verify_password(password, stored):
-            json_response(self, {"error": "密码错误", "code": "INVALID_PASSWORD"}, 401)
-            return
-        fa = self.admin_db.get_2fa()
-        if fa and not sec.verify_totp(fa["secret"], otp):
-            json_response(self, {"error": "验证码错误", "code": "INVALID_OTP"}, 400)
-            return
-        self.admin_db.disable_2fa()
-        self.admin_db.add_audit("2fa_disabled", {}, self._get_actor(), get_client_ip(self))
-        json_response(self, {"ok": True, "message": "双因素认证已关闭"})
-
-    def handle_api_recovery_codes(self, body):
-        """重新生成恢复码（旧的全部作废）。"""
-        if not self._require_auth():
-            return
-        otp = str(body.get("otp", "") or "").strip()
-        fa = self.admin_db.get_2fa()
-        if not fa or not fa.get("enabled"):
-            json_response(self, {"error": "2FA 未启用", "code": "2FA_OFF"}, 400)
-            return
-        if not sec.verify_totp(fa["secret"], otp):
-            json_response(self, {"error": "验证码错误", "code": "INVALID_OTP"}, 400)
-            return
-        codes = sec.generate_recovery_codes(8)
-        hashed = ",".join(sec.hash_recovery_code(c) for c in codes)
-        self.admin_db.set_2fa(fa["secret"], enabled=True, recovery=hashed)
-        self.admin_db.add_audit("2fa_recovery_regenerated", {},
-                                self._get_actor(), get_client_ip(self))
-        json_response(self, {"ok": True, "recovery_codes": codes,
-                             "warning": "旧恢复码已全部作废"})
-
     # ---------- 邮件 ----------
     def _mailer(self):
         s = self.admin_db.get_settings_all()
@@ -1327,24 +1184,6 @@ class AdminHandler(BaseHTTPRequestHandler):
             json_response(self, {"error": msg, "code": "NO_COMMISSIONS"}, 404)
             return
         json_response(self, {"order_ref": order_ref, "plan": plan, "message": msg})
-
-    def handle_api_clawback(self, order_ref, body):
-        if not self._require_auth():
-            return
-        confirm = body.get("confirm")
-        if not confirm:
-            json_response(self, {"error": "缺少 confirm=true，追回是资金操作需要显式确认",
-                                 "code": "CONFIRM_REQUIRED"}, 400)
-            return
-        eng = pay.ClawbackEngine(self._db_list()[0])
-        ok, msg, plan = eng.execute(order_ref)
-        self.admin_db.add_audit("clawback", {"order_ref": order_ref, "ok": ok,
-                                            "message": msg},
-                                self._get_actor(), get_client_ip(self))
-        if not ok:
-            json_response(self, {"error": msg, "code": "CLAWBACK_FAILED"}, 400)
-            return
-        json_response(self, {"ok": True, "message": msg, "plan": plan})
 
     def handle_api_debts(self, qs):
         if not self._require_auth():
@@ -1560,7 +1399,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            security_headers(self)
             self.end_headers()
             self.wfile.write(raw)
         except Exception:
@@ -1586,149 +1425,6 @@ class AdminHandler(BaseHTTPRequestHandler):
             json_response(self, {"ok": True, **pay_qr.order_state(self._payqr_db(), ref)})
         except Exception as e:
             json_response(self, {"ok": False, "error": str(e)})
-
-    def handle_api_payqr_save(self, body):
-        if not self._require_auth():
-            return
-        try:
-            kind = str(body.get("kind") or "").strip()
-            raw_b64 = str(body.get("image_b64") or "")
-            img = b""
-            if raw_b64:
-                # 去掉可能带的 data:image/png;base64, 前缀
-                if "," in raw_b64[:80]:
-                    raw_b64 = raw_b64.split(",", 1)[1]
-                import base64 as _b64
-                img = _b64.b64decode(raw_b64, validate=True)
-            r = pay_qr.save_qr(
-                self._payqr_db(), kind=kind, image_bytes=img,
-                label=str(body.get("label") or ""),
-                pay_url=str(body.get("pay_url") or ""),
-                account_name=str(body.get("account_name") or ""),
-                enabled=bool(body.get("enabled", True)),
-            )
-            json_response(self, {"ok": True, "saved": r})
-        except Exception as e:
-            json_response(self, {"ok": False, "error": str(e)})
-
-    def handle_api_payqr_delete(self, body):
-        if not self._require_auth():
-            return
-        try:
-            kind = str(body.get("kind") or "").strip()
-            ok = pay_qr.delete_qr(self._payqr_db(), kind)
-            json_response(self, {"ok": True, "deleted": ok})
-        except Exception as e:
-            json_response(self, {"ok": False, "error": str(e)})
-
-    def handle_api_payqr_confirm(self, body):
-        if not self._require_auth():
-            return
-        try:
-            ref = str(body.get("order_ref") or "").strip()
-            amt = body.get("amount_cents")
-            # 一个事务内完成：确认收款 + 订单转 paid + 出激活码。
-            # 原来分两步（confirm_paid + sync_order_status），中间一旦失败
-            # 就是「钱收了、书没出」，买家页和后台互相打脸。
-            r = pay_qr.fulfill_order(
-                self._payqr_db(), ref,
-                reviewer=self._get_actor() or "admin",
-                amount_cents=int(amt) if amt is not None else None,
-                act_secret=os.environ.get("EBOOK_ACT_SECRET", ""),
-            )
-            # 佣金要等订单真成 paid 之后才算，所以放在事务提交之后
-            commission = None
-            if r.get("delivered"):
-                try:
-                    commission = self.aff_engine.record_conversion(
-                        order_ref=ref,
-                        buyer_id=r.get("buyer_id") or "",
-                        amount_cents=int(r.get("amount_cents") or 0),
-                        product_id=r.get("book_key") or "",
-                        occurred_at=r.get("confirmed_at") or "",
-                    )
-                except Exception as ce:
-                    # 佣金失败不能掩盖「已收款已出书」这个事实，但必须留痕
-                    commission = {"error": str(ce)}
-            json_response(self, {"ok": True, "confirmed": r, "commission": commission})
-        except Exception as e:
-            json_response(self, {"ok": False, "error": str(e)})
-
-    def handle_api_payqr_reject(self, body):
-        if not self._require_auth():
-            return
-        try:
-            ref = str(body.get("order_ref") or "").strip()
-            r = pay_qr.reject_paid(
-                self._payqr_db(), ref,
-                reason=str(body.get("reason") or ""),
-                reviewer=self._get_actor() or "admin",
-            )
-            json_response(self, {"ok": True, "rejected": r})
-        except Exception as e:
-            json_response(self, {"ok": False, "error": str(e)})
-
-    def handle_api_payout_approve(self, pid):
-        if not self._require_auth():
-            return
-        try:
-            # 审批前先扣欠款：退款追回时已打出去的钱收不回来，会挂成欠款。
-            # 不在这里拦，欠钱的人照样能把新佣金提走，欠款台账就成了摆设。
-            debt_note = ""
-            try:
-                prow = self.aff_engine.get_payout(str(pid))
-                aid = prow.get("affiliate_id") or ""
-                # get_payout 不返回 code，只有 affiliate_id，按 id 查欠款
-                if aid:
-                    ceng = pay.ClawbackEngine(self._db_list()[0])
-                    owed = ceng.debt_balance_by_id(aid)
-                    if owed > 0:
-                        amt = int(prow.get("amount_cents") or 0)
-                        take = min(owed, amt)
-                        cok, cmsg, used = ceng.settle_debt(
-                            aid, take, "提现前抵扣退款欠款（payout %s）" % pid)
-                        if cok and used > 0:
-                            debt_note = "；已抵扣欠款 %d 分" % used
-            except Exception as de:                       # noqa: BLE001
-                debt_note = "；欠款检查跳过（%s）" % de
-
-            res = self.aff_engine.approve_payout(str(pid))
-            actor = self._get_actor()
-            ip = get_client_ip(self)
-            self.admin_db.add_audit("approve_payout",
-                                    {"payout_id": str(pid), "debt_note": debt_note},
-                                    actor, ip)
-            if debt_note and isinstance(res, dict):
-                res["debt_note"] = debt_note
-            json_response(self, res)
-        except AffiliateError as e:
-            json_response(self, {"error": str(e), "code": "AFFILIATE_ERROR"}, 400)
-
-    def handle_api_payout_reject(self, pid, body):
-        if not self._require_auth():
-            return
-        reason = body.get("reason", "")
-        try:
-            res = self.aff_engine.reject_payout(str(pid), reason)
-            actor = self._get_actor()
-            ip = get_client_ip(self)
-            self.admin_db.add_audit("reject_payout", {"payout_id": str(pid), "reason": reason}, actor, ip)
-            json_response(self, res)
-        except AffiliateError as e:
-            json_response(self, {"error": str(e), "code": "AFFILIATE_ERROR"}, 400)
-
-    def handle_api_payout_pay(self, pid, body):
-        if not self._require_auth():
-            return
-        payment_ref = body.get("payment_ref", "")
-        try:
-            res = self.aff_engine.mark_payout_paid(str(pid), payment_ref)
-            actor = self._get_actor()
-            ip = get_client_ip(self)
-            self.admin_db.add_audit("mark_payout_paid", {"payout_id": str(pid), "payment_ref": payment_ref}, actor, ip)
-            json_response(self, res)
-        except AffiliateError as e:
-            json_response(self, {"error": str(e), "code": "AFFILIATE_ERROR"}, 400)
 
     def handle_api_orders(self, qs):
         if not self._require_auth():
@@ -1788,162 +1484,6 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
         json_response(self, {"ok": True, "books": items})
 
-    def handle_api_order_manual(self, body):
-        """手工补单：把微信/闲鱼/私域的成交录进系统，并立刻计佣。
-
-        为什么必须存在：目标客户 90% 的交易不走支付网关，
-        没有这个入口，钱收了系统里也没有这笔单，佣金永远是 0，
-        整套分销对客户就是"假的"（审计判定：不做则分销价值归零）。
-
-        一次做完四件事，缺一件都会让账对不上：
-          ① 写 orders（status=paid，直接可下载）
-          ② 绑定推荐关系（买家 → 推荐人）
-          ③ 记 conversion
-          ④ 算两级佣金
-        """
-        if not self._require_auth():
-            return
-        try:
-            buyer = str(body.get("buyer_id") or "").strip()
-            book_key = str(body.get("book_key") or "").strip()
-            amount = int(body.get("amount_cents") or 0)
-            ref_code = str(body.get("ref_code") or "").strip()
-            occurred = str(body.get("occurred_at") or "").strip()
-
-            if not buyer:
-                json_response(self, {"ok": False, "error": "buyer_required",
-                                     "message": "请填买家称呼"})
-                return
-            if not book_key:
-                json_response(self, {"ok": False, "error": "book_required",
-                                     "message": "请选择书目"})
-                return
-            if amount <= 0:
-                json_response(self, {"ok": False, "error": "amount_invalid",
-                                     "message": "金额必须大于 0"})
-                return
-            if amount > 10 ** 13:
-                json_response(self, {"ok": False, "error": "amount_too_large",
-                                     "message": "金额超出上限"})
-                return
-
-            # 订单号：ORD + 日期 + 8 位随机，与在线下单同格式
-            order_ref = "ORD" + datetime.now().strftime("%Y%m%d") + secrets.token_hex(4).upper()
-            created_at = occurred or ebook_orders.now_text()
-
-            # 激活码用官方算法，保证阅读器能验过
-            act_secret = os.environ.get("EBOOK_ACT_SECRET", "")
-            activation = ""
-            if act_secret:
-                activation = ebook_orders.make_activation(buyer, book_key, act_secret)
-
-            conn = sqlite3.connect(self.orders_db_path, timeout=30)
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """INSERT INTO orders (
-                        id, order_ref, buyer_id, buyer_name,
-                        book_key, amount_cents, currency,
-                        ref_code, activation, stat_sig,
-                        status, paid_at, raw_payload, created_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        secrets.token_hex(16), order_ref, buyer, "",
-                        book_key, amount, "CNY",
-                        ref_code, activation, "",
-                        "paid", created_at,
-                        json.dumps({"source": "manual"}, ensure_ascii=False),
-                        created_at,
-                    ),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-            # 绑定推荐关系 + 记 conversion + 计佣
-            commission = {}
-            try:
-                if ref_code:
-                    # 用官方 bind_referral：它内部处理"已绑定过"的幂等，
-                    # 自己写 INSERT 会撞 UNIQUE 约束。
-                    ok_bind, bind_msg, _ = self.aff_engine.bind_referral(
-                        buyer, ref_code, source="manual"
-                    )
-                    if not ok_bind:
-                        commission.setdefault("bind_note", bind_msg)
-                conv = self.aff_engine.record_conversion(
-                    order_ref=order_ref,
-                    buyer_id=buyer,
-                    amount_cents=amount,
-                    product_id=book_key,
-                    occurred_at=created_at,
-                )
-                commission = conv if isinstance(conv, dict) else {}
-            except Exception as exc:
-                commission = {"error": str(exc)}
-
-            total = 0
-            levels = 0
-            for c in (commission.get("commissions") or []):
-                total += int(c.get("amount_cents") or 0)
-                levels += 1
-            if not total:
-                total = int(commission.get("total_cents") or 0)
-
-            json_response(self, {
-                "ok": True,
-                "order_ref": order_ref,
-                "activation": activation,
-                "amount_cents": amount,
-                "commission": {"total_cents": total, "levels": levels},
-            })
-        except Exception as exc:
-            json_response(self, {"ok": False, "error": "manual_order_failed",
-                                 "message": str(exc)})
-
-    def handle_api_order_refund(self, order_ref, body):
-        if not self._require_auth():
-            return
-        reason = body.get("reason", "")
-        try:
-            # 第一档（pending）由引擎的 void_conversion 处理
-            try:
-                self.aff_engine.void_conversion(order_ref, reason)
-            except AffiliateError as e:
-                # 引擎对「已打款」佣金会拒绝；这不是错误，正是第三档要处理的情况
-                if "already_paid" not in str(e):
-                    raise
-
-            # 第二、三档（available / paid）由 ClawbackEngine 处理
-            claw_msg = ""
-            try:
-                ceng = pay.ClawbackEngine(self._db_list()[0])
-                cok, claw_msg, cplan = ceng.execute(order_ref)
-                if cok and cplan.get("total_cents"):
-                    claw_msg = "追回 %d 分（%d 笔）" % (
-                        cplan["total_cents"], len(cplan.get("actions", [])))
-            except Exception as ce:                       # noqa: BLE001
-                claw_msg = "追回引擎异常：%s" % ce
-            # 再更新订单状态
-            # ebook_orders 没有 refund_order 函数（只处理回调），直接更新 orders 表
-            import sqlite3 as _sq
-            _now = ebook_orders.now_text()
-            with _sq.connect(self.orders_db_path) as _c:
-                _c.execute(
-                    "UPDATE orders SET status='refunded', refunded_at=? "
-                    "WHERE order_ref=? AND status!='refunded'",
-                    (_now, order_ref))
-            actor = self._get_actor()
-            ip = get_client_ip(self)
-            self.admin_db.add_audit("refund_order",
-                                    {"order_ref": order_ref, "reason": reason,
-                                     "clawback": claw_msg}, actor, ip)
-            json_response(self, {"order_ref": order_ref, "status": "refunded",
-                                 "clawback": claw_msg})
-        except AffiliateError as e:
-            json_response(self, {"error": str(e), "code": "AFFILIATE_ERROR"}, 400)
-
     def handle_api_settings_get(self):
         if not self._require_auth():
             return
@@ -1962,34 +1502,6 @@ class AdminHandler(BaseHTTPRequestHandler):
         # 支付统计
         pay_stats = self.admin_db.get_pay_stats()
         json_response(self, {"settings": result, "pay_stats": pay_stats})
-
-    def handle_api_settings_post(self, body):
-        if not self._require_auth():
-            return
-        actor = self._get_actor()
-        ip = get_client_ip(self)
-
-        # body 是 {key: value, ...}
-        # 先校验
-        ok, err = validate_settings(body)
-        if not ok:
-            json_response(self, {"error": err, "code": "VALIDATION_ERROR"}, 400)
-            return
-
-        # 密钥字段：如果提交的是空字符串或 "****"，不覆盖原值
-        for k in list(body.keys()):
-            if k in SECRET_KEYS:
-                v = body[k]
-                if v == "" or v == "****":
-                    # 不修改，从 body 中移除
-                    del body[k]
-                # 否则正常保存
-
-        # 保存（set_setting 内部已写审计日志）
-        for k, v in body.items():
-            self.admin_db.set_setting(k, str(v), actor, ip)
-
-        json_response(self, {"saved": list(body.keys())})
 
     def handle_api_test_pay(self, body):
         if not self._require_auth():
@@ -2052,25 +1564,26 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def handle_page(self):
         """返回单页 HTML"""
-        # 检查 cookie 中的 token（简化：通过 query string 或 header）
-        # 由于前端用 fetch 带 Bearer token，这里直接检查 Authorization header
-        # 但为了页面访问，也支持 cookie
         token = self._read_token()
-        if not verify_token(token):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            # 页面同样要发安全头（2026-12-21 修）：此前只有 JSON 响应带，
-            # 后台页面本身可被 iframe 套壳做点击劫持，XSS 也少了 nosniff 兜底。
-            security_headers(self)
-            self.end_headers()
-            self.wfile.write(LOGIN_PAGE_HTML.encode("utf-8"))
-            return
-
+        authenticated = verify_token(token)
+        if not authenticated:
+            with _token_lock:
+                old = _tokens.get(token)
+            if not old or not old["pre"] or old["expires"] <= time.time():
+                token = create_token(pre=True)
+        with _token_lock:
+            record = _tokens.get(token)
+            if not record:
+                raise guard.Denied()
+            csrf = record["csrf"]
+        page = ADMIN_PAGE_HTML if authenticated else LOGIN_PAGE_HTML
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if not authenticated:
+            self.send_header("Set-Cookie", guard.cookie(token, 300))
         security_headers(self)
         self.end_headers()
-        self.wfile.write(ADMIN_PAGE_HTML.encode("utf-8"))
+        self.wfile.write(page.replace("__CSRF__", csrf).encode("utf-8"))
 
 
 # ============ HTML 页面 ============
@@ -2139,7 +1652,7 @@ button:hover { background: #2563eb; }
 <div class="login-box">
     <h1>电子书分销后台</h1>
     <input type="password" id="pwd" placeholder="请输入管理员密码" onkeydown="if(event.key==='Enter')login()">
-    <input type="text" id="otp" placeholder="6 位动态验证码 / 恢复码"
+    <input type="text" id="otp" placeholder="6 位动态验证码"
            inputmode="numeric" autocomplete="one-time-code"
            style="display:none" onkeydown="if(event.key==='Enter')login()">
     <button onclick="login()">登录</button>
@@ -2152,7 +1665,7 @@ async function login() {
     try {
         const r = await fetch("/api/login", {
             method: "POST",
-            headers: {"Content-Type":"application/json"},
+            headers: {"Content-Type":"application/json", "X-CSRF-Token":"__CSRF__"},
             body: JSON.stringify({password: pwd, otp: (document.getElementById("otp")||{}).value||""})
         });
         const d = await r.json();
@@ -2667,7 +2180,7 @@ input[type="range"] {
             <div class="settings-section">
                 <h3>欠款台账</h3>
                 <p style="color:var(--muted);font-size:.85rem;margin-bottom:.75rem">
-                    退款追回时，已打款佣金若余额不足抵扣，差额会记成欠款，从后续佣金里优先扣。
+                    退款后已支付佣金登记为应收，不自动抵扣后续佣金。
                 </p>
                 <div class="form-row">
                     <button class="btn-primary btn-sm" onclick="loadDebts()">刷新</button>
@@ -2689,37 +2202,7 @@ input[type="range"] {
                     <label>当前状态</label>
                     <span id="2fa-status" class="badge">加载中</span>
                 </div>
-                <div id="2fa-off-box" style="display:none;margin-top:1rem">
-                    <p style="color:var(--muted);font-size:.85rem;margin-bottom:.75rem">
-                        开启后登录需要「密码 + 手机验证码」两步。用 Google Authenticator、
-                        微软 Authenticator 或 1Password 扫码。
-                    </p>
-                    <button class="btn-primary btn-sm" onclick="setup2FA()">生成二维码</button>
-                    <div id="2fa-qr-box" style="display:none;margin-top:1rem">
-                        <img id="2fa-qr" style="background:#fff;padding:8px;border-radius:8px;max-width:200px">
-                        <p style="margin:.75rem 0;font-size:.85rem">
-                            密钥（手工输入用）：<code id="2fa-secret" style="user-select:all"></code>
-                        </p>
-                        <div class="form-row">
-                            <label>输入 6 位验证码完成启用</label>
-                            <input type="text" id="2fa-otp" inputmode="numeric" style="max-width:140px">
-                            <button class="btn-success btn-sm" onclick="enable2FA()">启用</button>
-                        </div>
-                    </div>
-                </div>
-                <div id="2fa-on-box" style="display:none;margin-top:1rem">
-                    <div class="form-row">
-                        <label>剩余恢复码</label>
-                        <span id="2fa-recovery-left">0</span>
-                        <button class="btn-primary btn-sm" onclick="regenRecovery()">重新生成恢复码</button>
-                    </div>
-                    <div class="form-row">
-                        <label>关闭 2FA</label>
-                        <input type="password" id="2fa-off-pwd" placeholder="密码" style="max-width:160px">
-                        <input type="text" id="2fa-off-otp" placeholder="验证码" inputmode="numeric" style="max-width:120px">
-                        <button class="btn-danger btn-sm" onclick="disable2FA()">关闭</button>
-                    </div>
-                </div>
+                <p>双因素认证为必需项，重新绑定须在服务主机停机核身后操作。</p>
             </div>
 
             <div class="settings-section">
@@ -2987,15 +2470,27 @@ function esc(v) {
     return out;
 }
 
-async function api(path, opts={}) {
+async function api(path, opts={}, payload) {
+    if (typeof opts === "string") opts = {method:opts, body:payload};
     opts.headers = opts.headers || {};
     opts.credentials = "same-origin";
-    if (opts.body && typeof opts.body === "object") {
+    if (opts.method === "POST") {
         opts.headers["Content-Type"] = "application/json";
-        opts.body = JSON.stringify(opts.body);
+        opts.headers["X-CSRF-Token"] = "__CSRF__";
+        if (typeof opts.body !== "string") opts.body = JSON.stringify(opts.body || {});
     }
-    const r = await fetch(path, opts);
-    const d = await r.json().catch(()=>({}));
+    let r = await fetch(path, opts);
+    let d = await r.json().catch(()=>({}));
+    if (r.status === 428 && d.ticket) {
+        const otp = prompt(JSON.stringify(d.preview, null, 2) +
+            "\n请核对以上信息，输入未使用的 6 位动态验证码确认。票据有效期 120 秒，刚登录请等待下一时间步。");
+        if (!otp) throw new Error("已取消");
+        if (!/^[0-9]{6}$/.test(otp)) throw new Error("请输入 6 位动态验证码");
+        opts.headers["X-Confirm-Ticket"] = d.ticket;
+        opts.headers["X-Confirm-OTP"] = otp;
+        r = await fetch(path, opts);
+        d = await r.json().catch(()=>({}));
+    }
     if (r.status === 401) {
         toast("登录已过期，请重新登录", "error");
         // 服务端清 HttpOnly cookie（JS 删不掉 HttpOnly，必须由服务端下发过期）
@@ -3222,7 +2717,7 @@ async function rejectPaid(ref) {
 
 async function logout() {
     // HttpOnly cookie JS 删不掉，必须让服务端下发 Set-Cookie 过期
-    try { await fetch("/api/logout", {method:"POST", credentials:"same-origin"}); } catch(e) {}
+    await api("/api/logout", {method:"POST"});
     location.reload();
 }
 
@@ -3402,8 +2897,8 @@ async function loadCommissions() {
 // Payouts
 async function loadPayouts() {
     const d = await api("/api/payouts?status=");
-    const pending = (d.items || []).filter(p => p.status === "pending");
-    const processed = (d.items || []).filter(p => p.status !== "pending");
+    const pending = (d.items || []).filter(p => ["requested","approved"].includes(p.status));
+    const processed = (d.items || []).filter(p => !["requested","approved"].includes(p.status));
 
     const pt = document.getElementById("payout-pending-table");
     pt.innerHTML = "";
@@ -3411,10 +2906,13 @@ async function loadPayouts() {
         const tr = document.createElement("tr");
         tr.innerHTML = `<td>${esc(p.created_at)}</td><td>${esc(p.affiliate_code)}</td><td>${esc(p.amount_yuan)}</td><td>${esc(p.note)}</td>
             <td>
-                <button class="btn-sm btn-success" onclick="approvePayout(${Number(p.id)})">通过</button>
-                <button class="btn-sm btn-danger" onclick="showReject(${Number(p.id)})">拒绝</button>
-                <button class="btn-sm btn-primary" onclick="showPay(${Number(p.id)})">标记打款</button>
+                <button class="btn-sm btn-success" data-id="${esc(p.id)}" onclick="approvePayout(this.dataset.id)">通过</button>
+                <button class="btn-sm btn-danger" data-id="${esc(p.id)}" onclick="showReject(this.dataset.id)">拒绝</button>
+                <button class="btn-sm btn-primary" data-id="${esc(p.id)}" onclick="showPay(this.dataset.id)">标记打款</button>
             </td>`;
+        const buttons = tr.querySelectorAll("button");
+        buttons[0].hidden = p.status !== "requested";
+        buttons[2].hidden = p.status !== "approved";
         pt.appendChild(tr);
     });
     if (pending.length === 0) pt.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted)">暂无待审核提现</td></tr>';
@@ -3732,8 +3230,7 @@ async function loadBackups() {
     let h = '<table><thead><tr><th>备份</th><th>大小</th><th>操作</th></tr></thead><tbody>';
     list.forEach(b => {
         h += `<tr><td>${esc(b.name)}</td><td>${(b.size/1024).toFixed(1)} KB</td>`
-           + `<td><button class="btn-sm btn-danger" data-p="${esc(b.path)}" `
-           + `onclick="restoreBackup(this.dataset.p)">恢复</button></td></tr>`;
+           + "<td>仅限停机后离线恢复</td></tr>";
     });
     box.innerHTML = h + '</tbody></table>';
 }
@@ -3744,15 +3241,6 @@ async function createBackup() {
         const d = await api("/api/backups/create", {method:"POST", body:{label}});
         toast("备份成功：" + (d.message||""), "success");
         loadBackups();
-    } catch(e) {}
-}
-
-async function restoreBackup(path) {
-    if (!confirm("确定要用这个备份覆盖当前数据库吗？\n\n恢复前会自动再备份一份现状，但请务必确认。")) return;
-    try {
-        const d = await api("/api/backups/restore", {method:"POST", body:{path}});
-        toast(d.message || "已恢复", "success");
-        alert("数据已恢复。建议重启后台进程以重新加载数据库。");
     } catch(e) {}
 }
 
@@ -3801,14 +3289,9 @@ async function loadSecurity() {
     if (d.enabled) {
         badge.textContent = "已启用";
         badge.className = "badge badge-available";
-        document.getElementById("2fa-off-box").style.display = "none";
-        document.getElementById("2fa-on-box").style.display = "block";
-        document.getElementById("2fa-recovery-left").textContent = d.recovery_codes_left || 0;
     } else {
-        badge.textContent = "未启用";
+        badge.textContent = "未绑定";
         badge.className = "badge badge-void";
-        document.getElementById("2fa-off-box").style.display = "block";
-        document.getElementById("2fa-on-box").style.display = "none";
     }
     // TLS 状态
     const t = document.getElementById("tls-status");
@@ -3831,53 +3314,6 @@ async function loadSecurity() {
     // 密码框留空，表示不修改
 }
 
-async function setup2FA() {
-    const d = await api("/api/security/2fa/setup", {method:"POST", body:{}});
-    document.getElementById("2fa-qr-box").style.display = "block";
-    if (d.qr_png_base64) {
-        document.getElementById("2fa-qr").src = "data:image/png;base64," + d.qr_png_base64;
-    } else {
-        document.getElementById("2fa-qr").style.display = "none";
-    }
-    document.getElementById("2fa-secret").textContent = d.secret || "";
-    toast("扫码后输入验证码完成启用", "success");
-}
-
-async function enable2FA() {
-    const otp = document.getElementById("2fa-otp").value.trim();
-    if (!otp) { toast("请输入验证码", "error"); return; }
-    try {
-        const d = await api("/api/security/2fa/enable", {method:"POST", body:{otp}});
-        // 恢复码只显示这一次
-        const codes = (d.recovery_codes||[]).join("\n");
-        alert("2FA 已启用！\n\n请立即保存这些恢复码（只显示这一次）：\n\n" + codes
-              + "\n\n手机丢失时用它们登录，每个只能用一次。");
-        loadSecurity();
-    } catch(e) {}
-}
-
-async function disable2FA() {
-    const pwd = document.getElementById("2fa-off-pwd").value;
-    const otp = document.getElementById("2fa-off-otp").value.trim();
-    if (!pwd || !otp) { toast("密码和验证码都要填", "error"); return; }
-    if (!confirm("关闭 2FA 会降低账号安全性，确定吗？")) return;
-    try {
-        await api("/api/security/2fa/disable", {method:"POST", body:{password:pwd, otp}});
-        toast("2FA 已关闭", "success");
-        loadSecurity();
-    } catch(e) {}
-}
-
-async function regenRecovery() {
-    const otp = prompt("请输入当前 6 位验证码（重新生成会让旧恢复码全部作废）");
-    if (!otp) return;
-    try {
-        const d = await api("/api/security/recovery-codes", {method:"POST", body:{otp}});
-        alert("新的恢复码（旧的全部作废）：\n\n" + (d.recovery_codes||[]).join("\n"));
-        loadSecurity();
-    } catch(e) {}
-}
-
 async function saveMail() {
     const body = {
         "mail.smtp_host": document.getElementById("mail-host").value.trim(),
@@ -3889,7 +3325,7 @@ async function saveMail() {
     const pwd = document.getElementById("mail-pass").value;
     if (pwd) body["mail.password"] = pwd;   // 留空不覆盖
     try {
-        await api("/api/settings", {method:"POST", body:{settings: body}});
+        await api("/api/settings", {method:"POST", body:body});
         document.getElementById("mail-pass").value = "";
         toast("邮件配置已保存", "success");
     } catch(e) {}
@@ -3970,32 +3406,25 @@ def run_server(port, admin_db, aff_engine, orders_db_path, admin_password,
     AdminHandler.aff_db_path = getattr(aff_engine, "db_path", "aff.db")
 
     if bind_host not in ("127.0.0.1", "localhost"):
-        print(
-            f"[{now_str()}] [警告] 后台正在监听 {bind_host}，同网段均可访问。"
-            "后台无 HTTPS，令牌在网络上明文传输；公网使用必须先套反向代理 + TLS。",
-            file=sys.stderr,
-        )
+        raise SystemExit("后台仅允许回环监听")
+    if bool(tls_cert) != bool(tls_key) or (not tls_cert and "127.0.0.1" not in TRUSTED_PROXIES):
+        raise SystemExit("必须配置 TLS 证书和私钥，或配置受控回环 HTTPS 代理")
+    AdminHandler.admin_origin = guard.origin(port)
+    pay_qr.init_db(orders_db_path)
     # 必须是多线程：单线程 HTTPServer 下，任何一个慢请求（含未登录的大 body）
     # 都会把整个后台冻住。daemon_threads 保证 Ctrl-C 能立刻退出。
     server = ThreadingHTTPServer((bind_host, port), AdminHandler)
     server.daemon_threads = True
 
-    scheme = "http"
     if tls_cert and tls_key:
         ok, msg = sec.wrap_socket_tls(server, tls_cert, tls_key)
         if ok:
-            scheme = "https"
             print(f"[{now_str()}] {msg}")
         else:
             print(f"[{now_str()}] [错误] TLS 启用失败：{msg}", file=sys.stderr)
-            print(f"[{now_str()}] 已中止启动。若要放弃 TLS 请显式不传 --tls-cert/--tls-key",
-                  file=sys.stderr)
-            return
-    elif bind_host not in ("127.0.0.1", "localhost"):
-        print(f"[{now_str()}] [警告] 未启用 TLS 却监听 {bind_host}，"
-              "令牌将在网络上明文传输", file=sys.stderr)
-
-    print(f"[{now_str()}] 管理后台已启动: {scheme}://{bind_host}:{port}")
+            server.server_close()
+            raise SystemExit("TLS 启动失败")
+    print(f"[{now_str()}] 管理入口 {AdminHandler.admin_origin}")
     print(f"[{now_str()}] 备份目录: {backup_dir or '（未配置，备份功能不可用）'}")
 
     # 自动备份线程（2026-12-21 补）：此前只有手动点「创建备份」，
@@ -4264,7 +3693,7 @@ def main():
     parser.add_argument(
         "--host",
         default="127.0.0.1",
-        help="监听地址。默认 127.0.0.1 仅本机；要同网段访问才用 0.0.0.0",
+        help="仅允许回环监听",
     )
     parser.add_argument("--backup-dir", default="backups", help="数据库备份目录")
     parser.add_argument("--backup-keep", type=int, default=20, help="保留最近几份备份")
@@ -4272,6 +3701,7 @@ def main():
     parser.add_argument("--tls-key", default="", help="TLS 私钥路径（PEM）")
     parser.add_argument("--gen-cert", action="store_true",
                         help="生成自签证书到 --tls-cert/--tls-key 后退出")
+    parser.add_argument("--enroll-2fa", action="store_true", help="在本地终端首次绑定 TOTP 验证器")
     parser.add_argument("--selftest", action="store_true", help="运行自测")
     args = parser.parse_args()
 
@@ -4314,6 +3744,13 @@ def main():
 
     # 正常启动
     admin_db = AdminDB(args.settings_db)
+    if args.enroll_2fa:
+        try:
+            guard.enroll(admin_db)
+        except (guard.Denied, ImportError, OSError) as exc:
+            raise SystemExit(str(exc)) from None
+        print("绑定成功，请在下一个时间步登录")
+        return
     ebook_orders.init_db(args.orders_db)
 
     # 从 settings 读取当前费率初始化引擎

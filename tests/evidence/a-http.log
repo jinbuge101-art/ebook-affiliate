@@ -1,0 +1,12 @@
+test_amount_change_and_concurrent_approval (test_admin_guard.AdminGuardTest.test_amount_change_and_concurrent_approval) ... ok
+test_missing_wrong_cross_and_duplicate_csrf_zero_writes (test_admin_guard.AdminGuardTest.test_missing_wrong_cross_and_duplicate_csrf_zero_writes) ... ok
+test_online_qr_sale_and_refund_share_transaction (test_admin_guard.AdminGuardTest.test_online_qr_sale_and_refund_share_transaction) ... ok
+test_otp_replay_ticket_expiry_session_and_intent (test_admin_guard.AdminGuardTest.test_otp_replay_ticket_expiry_session_and_intent) ... ok
+test_pre_session_origin_cookie_and_logout (test_admin_guard.AdminGuardTest.test_pre_session_origin_cookie_and_logout) ... ok
+test_qr_payment_and_refund (test_admin_guard.AdminGuardTest.test_qr_payment_and_refund) ... ok
+test_rollback_on_rejected_business_write (test_admin_guard.AdminGuardTest.test_rollback_on_rejected_business_write) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 1.911s
+
+OK

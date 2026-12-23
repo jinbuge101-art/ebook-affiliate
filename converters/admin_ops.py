@@ -14,7 +14,12 @@
 from __future__ import annotations
 
 import csv
-import hashlib
+import backup_drill as snapshots
+from contextlib import ExitStack, closing
+import json
+from pathlib import Path
+import re
+import tempfile
 import hmac
 import io
 import os
@@ -23,7 +28,7 @@ import smtplib
 import sqlite3
 import ssl
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -35,131 +40,83 @@ from typing import Dict, List, Optional, Tuple
 # 一、数据库备份 / 恢复
 # ============================================================
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 256), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def backup_databases(db_paths: List[str], backup_dir: str,
-                     label: str = "") -> Tuple[bool, str, Dict]:
-    """备份多个 SQLite 库到一个目录，返回 (成功, 消息, 清单)。
-
-    用 sqlite3 的 backup() 而不是文件复制：
-    - 文件复制在 WAL 模式下会丢数据，或复制到写一半的状态
-    - backup() 是原子的、一致的，还能在线备份（不用停服务）
-    """
+                     label: str = "", *, key_version: Optional[str] = None) -> Tuple[bool, str, Dict]:
+    """暂停库写入后逐库复制。全部快照、分组报告和本地回执成功才发布目录。"""
     try:
-        os.makedirs(backup_dir, exist_ok=True)
-    except OSError as e:
-        return False, "无法创建备份目录：%s" % e, {}
+        dbs = [Path(src) for src in db_paths]
+        if not dbs or len({snapshots.safe_name(src.name) for src in dbs}) != len(dbs):
+            raise ValueError("数据库缺失或重名")
+        if any(not src.is_file() for src in dbs):
+            raise ValueError("源库缺失")
+        if label and not re.fullmatch(r"[\w-]{1,32}", label):
+            raise ValueError("备份标签仅可使用字母、数字、下划线、汉字和连字符")
+        version = key_version if key_version is not None else os.environ.get(
+            "EBOOK_BACKUP_KEY_VERSION", "unregistered")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,31}", version):
+            raise ValueError("无效密钥版本")
+        dest = Path(backup_dir)
+        dest.mkdir(mode=0o700, exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=dest) as parent:
+            out = Path(parent) / "snapshot"
+            out.mkdir(mode=0o700)
+            with ExitStack() as locks:
+                # 在独立连接上按固定顺序持有所有库的写锁。读取连接不持写事务。
+                for src in sorted(dbs, key=lambda x: str(x.resolve())):
+                    uri = src.resolve(strict=True).as_uri()
+                    lock = locks.enter_context(closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=10)))
+                    lock.execute("BEGIN IMMEDIATE")
+                start = datetime.now(timezone.utc)
+                for src in dbs:
+                    uri = src.resolve(strict=True).as_uri()
+                    with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as source, \
+                            closing(sqlite3.connect(out / src.name)) as target:
+                        source.backup(target)
+                        target.execute("PRAGMA journal_mode=DELETE")
+                    os.chmod(out / src.name, 0o600)
+            stamp = start.strftime("%Y%m%d_%H%M%S_%f")
+            final = dest / ("backup_" + stamp + ("_" + label if label else ""))
+            manifest = {
+                "format": 2, "created_at": start.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                "snapshot_started_utc": start.isoformat(), "app_version": snapshots.APP_VERSION,
+                "mapping": snapshots.MAPPING, "mapping_sha256": snapshots.MAPPING_SHA,
+                "key_version": version, "label": label, "dir": str(final),
+                "files": [{"source": src.name, "backup": src.name, **snapshots.report(out / src.name)}
+                          for src in dbs],
+            }
+            header = out / "manifest.json"
+            for path in (header, out / "receipt.json"):
+                data = manifest if path == header else snapshots.receipt(manifest, snapshots.digest(header))
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(data, stream, ensure_ascii=False, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            sha = snapshots.digest(header)
+            out.rename(final)
+        msg = f"备份完成：{len(dbs)} 个库，密钥版本 {version}，清单 sha256={sha}"
+        return True, msg, {**manifest, "receipt_sha256": sha}
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        return False, "备份失败：" + str(exc), {}
 
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    suffix = ("_" + label) if label else ""
-    outdir = os.path.join(backup_dir, "backup_%s%s" % (stamp, suffix))
+
+def verify_backup(backup_path: str, *, trusted_sha: Optional[str] = None) -> Tuple[bool, str, Dict]:
+    """恢复前重算映射、快照 SHA256、外键和金额。线上恢复应独立核验登记摘要。"""
     try:
-        os.makedirs(outdir, exist_ok=True)
-    except OSError as e:
-        return False, "无法创建备份子目录：%s" % e, {}
-
-    manifest = {
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "label": label,
-        "dir": outdir,
-        "files": [],
-    }
-
-    for src in db_paths:
-        if not os.path.isfile(src):
-            manifest["files"].append({
-                "source": os.path.basename(src), "skipped": True,
-                "reason": "文件不存在",
-            })
-            continue
-        dst = os.path.join(outdir, os.path.basename(src))
-        try:
-            sconn = sqlite3.connect(src, timeout=10)
-            dconn = sqlite3.connect(dst)
-            with dconn:
-                sconn.backup(dconn)
-            # 完整性校验：备份出来的库必须能通过 integrity_check
-            cur = dconn.execute("PRAGMA integrity_check")
-            verdict = (cur.fetchone() or ["?"])[0]
-            dconn.close()
-            sconn.close()
-            if verdict != "ok":
-                return False, "备份 %s 完整性校验失败：%s" % (src, verdict), manifest
-            manifest["files"].append({
-                "source": os.path.basename(src),
-                "backup": os.path.basename(dst),
-                "size": os.path.getsize(dst),
-                "sha256": _sha256_file(dst),
-                "integrity": verdict,
-            })
-        except sqlite3.Error as e:
-            return False, "备份 %s 失败：%s" % (src, e), manifest
-
-    # 写清单
-    import json
-    mpath = os.path.join(outdir, "manifest.json")
-    with open(mpath, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-
-    ok_cnt = sum(1 for x in manifest["files"] if not x.get("skipped"))
-    return True, "备份完成：%d 个库 → %s" % (ok_cnt, outdir), manifest
-
-
-def verify_backup(backup_path: str) -> Tuple[bool, str, Dict]:
-    """校验备份目录：文件存在 + sha256 对得上 + integrity_check 通过。"""
-    import json
-
-    if os.path.isfile(backup_path):
-        backup_path = os.path.dirname(backup_path)
-    mpath = os.path.join(backup_path, "manifest.json")
-    if not os.path.isfile(mpath):
-        return False, "缺少 manifest.json，不是有效备份", {}
-    try:
-        with open(mpath, encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (OSError, ValueError) as e:
-        return False, "清单损坏：%s" % e, {}
-
-    problems = []
-    for item in manifest.get("files", []):
-        if item.get("skipped"):
-            continue
-        p = os.path.join(backup_path, item["backup"])
-        if not os.path.isfile(p):
-            problems.append("%s 缺失" % item["backup"])
-            continue
-        if _sha256_file(p) != item["sha256"]:
-            problems.append("%s sha256 不匹配（文件被改动）" % item["backup"])
-            continue
-        try:
-            c = sqlite3.connect(p)
-            v = (c.execute("PRAGMA integrity_check").fetchone() or ["?"])[0]
-            c.close()
-            if v != "ok":
-                problems.append("%s 数据库损坏：%s" % (item["backup"], v))
-        except sqlite3.Error as e:
-            problems.append("%s 打不开：%s" % (item["backup"], e))
-
-    if problems:
-        return False, "备份校验失败：" + "；".join(problems), manifest
-    return True, "备份完好（%d 个库）" % len([x for x in manifest.get("files", [])
-                                         if not x.get("skipped")]), manifest
+        manifest = snapshots.verify(backup_path, trusted_sha)
+        return True, "备份完好（%d 个库）" % len(manifest["files"]), manifest
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        return False, "备份校验失败：" + str(exc), {}
 
 
 def restore_backup(backup_path: str, target_paths: Dict[str, str],
-                   safety_backup_dir: Optional[str] = None) -> Tuple[bool, str]:
+                   safety_backup_dir: Optional[str] = None, *,
+                   trusted_sha: Optional[str] = None) -> Tuple[bool, str]:
     """恢复备份。target_paths: {备份里的文件名: 目标路径}。
 
     安全设计：恢复前先把当前库再备份一份（safety_backup_dir），
     恢复错了还能退回去。这个「后悔药」比省一次磁盘写入重要得多。
     """
-    ok, msg, manifest = verify_backup(backup_path)
+    ok, msg, manifest = verify_backup(backup_path, trusted_sha=trusted_sha)
     if not ok:
         return False, msg
     if os.path.isfile(backup_path):
@@ -173,6 +130,8 @@ def restore_backup(backup_path: str, target_paths: Dict[str, str],
             if not bok:
                 return False, "恢复前备份失败，已中止：%s" % bmsg
 
+    if set(target_paths) != {f["source"] for f in manifest["files"]}:
+        return False, "必须恢复完整批次"
     restored = []
     for item in manifest.get("files", []):
         if item.get("skipped"):
@@ -184,14 +143,12 @@ def restore_backup(backup_path: str, target_paths: Dict[str, str],
         dst = target_paths[src_name]
         try:
             # 用 backup() 而不是 shutil.copy2：目标库可能正被打开
-            s = sqlite3.connect(src)
-            d = sqlite3.connect(dst)
-            with d:
+            uri = Path(src).resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as s, closing(sqlite3.connect(dst)) as d:
                 s.backup(d)
-            v = (d.execute("PRAGMA integrity_check").fetchone() or ["?"])[0]
-            d.close()
-            s.close()
-            if v != "ok":
+                v = (d.execute("PRAGMA integrity_check").fetchone() or ["?"])[0]
+                orphan = d.execute("PRAGMA foreign_key_check").fetchone()
+            if v != "ok" or orphan:
                 return False, "恢复 %s 后完整性校验失败：%s" % (dst, v)
             restored.append(os.path.basename(dst))
         except sqlite3.Error as e:

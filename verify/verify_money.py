@@ -52,7 +52,8 @@ bal_rel = jout("balance", "--code", "bob")
 print(f"[4] bob 余额(已释放): {json.dumps(bal_rel, ensure_ascii=False)}")
 
 # 提现
-rc, out = run("payout", "--code", "bob", "--amount", "3000")
+rc, out = run("payout", "--code", "bob", "--amount", "3000",
+              "--request-id", "verify-money-1", "--destination-ref", "verify-dest")
 print(f"[5] 申请提现 30 元 → rc={rc} {out.strip()[:150]}")
 pid = None
 for line in out.splitlines():

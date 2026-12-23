@@ -3,7 +3,7 @@
 
 """
 ebook_orders.py
-Python 3.10+，仅使用标准库。
+Python 3.10+。在线章节需已列入 requirements.txt 的 cryptography。
 
 生产环境：
     EBOOK_PAY_SECRET       支付回调验签密钥
@@ -43,22 +43,23 @@ Python 3.10+，仅使用标准库。
 对接边界：
     1. 生产环境使用已有的 ebook_affiliate.AffiliateEngine。
     2. selftest 使用独立的 SQLite 分销契约测试实现，不访问生产数据库。
-       如果同目录存在 commercialize.py，还会提取其两个纯函数进行对照。
+       导入 commercialize.py 的两个纯函数对照旧版。
     3. 两个独立 SQLite 数据库无法通过给出的 AffiliateEngine API 实现
        跨库原子事务。因此生产分销引擎必须以 order_ref 实现转换、释放、
        撤销操作的幂等性。
-    4. void_conversion 必须在分销引擎自己的事务内判断提现状态，
-       已提现时不得扣款，并返回明确的失败结果或抛出相应异常。
-       get_balance 的汇总数据不能可靠判断某一笔订单是否已提现。
-    5. 题目中的支付签名不包含 book_key、ref、buyer_name。
-       外部支付系统必须保证这些字段来自可信订单数据，并使用 HTTPS。
+    4. 在线单校验原始签名报文并消费持久待办。旧签名只用于隔离自检。
+    5. 订单服务仅供受控回环 HTTPS 代理访问，配置见在线版文档。
     6. init 和 selftest 不要求生产密钥；serve 和 sim-pay 必须配置密钥。
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
+import activation_v2
+import order_events
+import online_reader
+import ipaddress
+from http.cookies import SimpleCookie
 import contextlib
 import hashlib
 import hmac
@@ -232,6 +233,7 @@ class Book:
     amount_cents: int
     description: str
     filename: str
+    edition: str = ""
 
 
 def load_books(filename: str) -> dict[str, Book]:
@@ -273,7 +275,13 @@ def load_books(filename: str) -> dict[str, Book]:
         if book_file and Path(book_file).is_absolute():
             raise ConfigError(f"商品 {key} 的文件必须使用相对路径")
 
+        edition = item.get("edition", "")
+        if (not isinstance(edition, str) or len(edition) > 128
+                or ("edition" in item and (not edition.strip() or not book_file))
+                or (edition and edition != edition.strip())):
+            raise ConfigError("在线商品必须指定有效的 edition 和章节文件")
         result[key] = Book(
+            edition=edition,
             title=title,
             amount_cents=amount,
             description=description,
@@ -299,6 +307,29 @@ class Config:
     # 后台设置库路径。必须与 admin_console.py --settings-db 指向同一个文件，
     # 否则后台改的费率/最低提现额，订单侧永远读不到（审计 P0）。
     settings_db_path: str = "admin_settings.db"
+    channel: str = ""
+    merchant: str = ""
+    origin: str = ""
+    key_path: str = ""
+    key_id: str = "v1"
+    content_key_path: str = ""
+    refund_days: int | None = None
+    offline_fixture: bool = False
+
+    def activation_key(self) -> bytes:
+        try:
+            return activation_v2.load_key(self.key_path)
+        except (OSError, ValueError) as exc:
+            raise ConfigError("在线激活密钥不可用") from exc
+
+    def content_key(self) -> bytes:
+        try:
+            key = activation_v2.load_key(self.content_key_path)
+        except (OSError, ValueError) as exc:
+            raise ConfigError("在线内容密钥不可用") from exc
+        if hmac.compare_digest(key, self.activation_key()):
+            raise ConfigError("内容和激活密钥须独立")
+        return key
 
     @classmethod
     def from_env(
@@ -320,12 +351,12 @@ class Config:
         if payment_url:
             parsed = urlsplit(payment_url)
             if (
-                parsed.scheme not in ("https", "http")
+                parsed.scheme != "https"
                 or not parsed.netloc
                 or parsed.username is not None
                 or parsed.password is not None
             ):
-                raise ConfigError("EBOOK_PAYMENT_URL 必须是合法的 HTTP(S) 地址")
+                raise ConfigError("EBOOK_PAYMENT_URL 必须是合法的 HTTPS 地址")
 
         stat_json = os.environ.get("EBOOK_STAT_JSON", "compact")
         if stat_json not in {
@@ -339,6 +370,14 @@ class Config:
         return cls(
             db_path=db_path,
             aff_db_path=os.environ.get("EBOOK_AFF_DB", "aff.db"),
+            channel=os.environ.get("EBOOK_CHANNEL", ""),
+            merchant=os.environ.get("EBOOK_MERCHANT", ""),
+            key_path=os.environ.get("EBOOK_V2_KEY", ""),
+            key_id=os.environ.get("EBOOK_V2_KID", "v1"),
+            content_key_path=os.environ.get("EBOOK_CONTENT_KEY", ""),
+            origin=os.environ.get("EBOOK_READER_ORIGIN", ""),
+            refund_days=(env_int("EBOOK_REFUND_DAYS", 0, 0, 36500)
+                         if os.environ.get("EBOOK_REFUND_DAYS") else None),
             pay_secret=pay_secret,
             act_secret=act_secret,
             order_token=order_token,
@@ -559,9 +598,11 @@ def init_db(db_path: str) -> None:
         try:
             conn.executescript(
                 "BEGIN IMMEDIATE;\n"
-                + SCHEMA
-                + "\nCOMMIT;"
+                + SCHEMA + activation_v2.SCHEMA + order_events.SCHEMA
             )
+            import ops_audit
+            ops_audit.init_schema(conn, "orders")
+            conn.commit()
         except BaseException:
             if conn.in_transaction:
                 conn.rollback()
@@ -1150,7 +1191,7 @@ class OrderService:
         self,
         row: sqlite3.Row | dict[str, Any],
     ) -> dict[str, Any]:
-        if row["status"] == "refunded":
+        if row["status"] not in ("paid", "released") or row["refunded_at"]:
             raise APIError(409, "order_refunded")
 
         return {
@@ -1179,11 +1220,67 @@ class OrderService:
         if book.amount_cents != amount_cents:
             raise APIError(409, "amount_mismatch")
 
+    def accept_callback(self, raw: bytes, signature: str, *, refund: bool) -> dict:
+        """签名覆盖原始报文。业务收据与订单一次提交，再消费可重试的跨库待办。"""
+        event, _ = parse_json_body(raw)
+        try:
+            with write_db(self.config.db_path) as db:
+                now = unix_time()
+                order_events.validate(self.config, event, raw, signature, refund, now)
+                order_events.record(db, event, refund, now, now_text())
+        except order_events.Rejected as exc:
+            raise APIError(exc.status, "callback_rejected") from exc
+        self.drain_events(event["order_ref"])
+        return {"ok": True}
+
+    def drain_events(self, order_ref=None) -> int:
+        """任何一步中断均可重试。目标库用 order_ref / refund_key 唯一去重。"""
+        with read_db(self.config.db_path) as db:
+            refs = db.execute("""SELECT DISTINCT order_ref FROM order_events
+                                WHERE done=0 AND (? IS NULL OR order_ref=?)""",
+                              (order_ref, order_ref)).fetchall()
+        completed = 0
+        for ref, in refs:
+            with write_db(self.config.db_path) as db:
+                jobs = db.execute("""SELECT * FROM order_events WHERE order_ref=? AND done=0
+                                     ORDER BY id""", (ref,)).fetchall()
+                if not jobs:
+                    continue
+                order = find_order(db, ref)
+                with self.new_engine() as engine:
+                    for job in jobs:
+                        if job["kind"] == "sale":
+                            bind_referral_safely(engine, order["buyer_id"], order["ref_code"])
+                            result = call_affiliate(engine, "record_conversion", order_ref=ref,
+                                buyer_id=order["buyer_id"], amount_cents=order["amount_cents"],
+                                product_id=order["book_key"], occurred_at=order["paid_at"])
+                            conversion = result["conversion"]
+                            if (conversion["buyer_id"] != order["buyer_id"]
+                                    or conversion["amount_cents"] != order["amount_cents"]
+                                    or conversion["product_id"] != order["book_key"]):
+                                raise AffiliateError("跨库订单不符")
+                            if order["status"] not in ("paid", "released") or order["refunded_at"]:
+                                # 退款已先到，不再发码或生成交付通知。
+                                db.execute("UPDATE order_events SET done=1 WHERE id=?", (job["id"],))
+                                continue
+                            edition = db.execute("SELECT edition FROM online_orders WHERE order_ref=?",
+                                                 (ref,)).fetchone()[0]
+                            activation_v2.issue_v2(db, ref, self.config.activation_key(),
+                                                   edition=edition, kid=self.config.key_id)
+                        else:
+                            call_affiliate(engine, "apply_refund", ref, job["business_key"],
+                                           job["amount_cents"], order["currency"])
+                        order_events.complete(db, job["business_key"])
+                        completed += 1
+        return completed
+
     def pay_callback(
         self,
         payload: dict[str, Any],
         raw_payload: str | None = None,
     ) -> dict[str, Any]:
+        if not self.config.offline_fixture:
+            raise APIError(403, "legacy_callback_disabled")
         data = verify_callback(
             payload,
             self.config.pay_secret,
@@ -1325,6 +1422,8 @@ class OrderService:
         self,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
+        if not self.config.offline_fixture:
+            raise APIError(403, "legacy_callback_disabled")
         data = verify_callback(
             payload,
             self.config.pay_secret,
@@ -1420,8 +1519,16 @@ class OrderService:
             forbid_pipe=True,
         )
 
-        row = get_order(self.config.db_path, order_ref)
-
+        with write_db(self.config.db_path) as db:
+            row = find_order(db, order_ref)
+            online = db.execute("SELECT edition FROM online_orders WHERE order_ref=?", (order_ref,)).fetchone()
+            if online:
+                if not activation_v2.is_v2(db, order_ref) or row["status"] not in ("paid", "released") or row["refunded_at"]:
+                    raise APIError(403, "not_eligible")
+                code = activation_v2.issue_v2(db, order_ref, self.config.activation_key(),
+                                              edition=online[0], kid=self.config.key_id)
+                return {"ok": True, "order_ref": order_ref, "activation": code,
+                        "book_key": row["book_key"], "reader_url": "/read?" + urlencode({"book": row["book_key"]})}
         if row is None:
             raise APIError(404, "order_not_found")
 
@@ -1461,11 +1568,15 @@ class OrderService:
         if order is None:
             raise APIError(404, "order_not_found")
 
-        if order["status"] == "refunded":
+        if order["status"] not in ("paid", "released") or order["refunded_at"]:
             raise APIError(403, "order_refunded")
+        if not order["activation"]:
+            raise APIError(403, "online_only")
 
         book = self.config.books.get(order["book_key"])
 
+        if book and book.edition:
+            raise APIError(403, "online_only")
         if book is not None and book.filename:
             filename = book.filename
         else:
@@ -2037,6 +2148,8 @@ class OrderHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if getattr(self, "_checkout_cookie", "") and status == 200:
+            self.send_header("Set-Cookie", self._checkout_cookie)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -2139,6 +2252,70 @@ class OrderHandler(BaseHTTPRequestHandler):
 
         return parse_json_body(body)
 
+    def reader_transport(self, *, browser=False) -> str:
+        """订单后端只授信受控回环反代，公网不得直接访问后端端口。"""
+        origin = self.service.config.origin
+        if (not origin or not origin.startswith("https://")
+                or self.client_address[0] != "127.0.0.1"
+                or self.headers.get_all("Host") != [urlsplit(origin).netloc]
+                or self.headers.get_all("X-Forwarded-Proto") != ["https"]
+                or (browser and self.headers.get_all("Origin") != [origin])):
+            raise APIError(403, "untrusted_origin")
+        addresses = self.headers.get_all("X-Real-IP", [])
+        try:
+            if len(addresses) == 1:
+                return str(ipaddress.ip_address(addresses[0]))
+        except ValueError:
+            pass
+        raise APIError(403, "untrusted_source")
+
+    def order_owner(self, db, ref):
+        if not re.fullmatch(r"ORD[A-F0-9]{40}", ref):
+            raise APIError(403, "access_denied")
+        cookies = self.headers.get_all("Cookie", [])
+        if len(cookies) != 1:
+            raise APIError(403, "access_denied")
+        jar = SimpleCookie()
+        jar.load(cookies[0])
+        cookie = jar.get("__Host-read-" + ref)
+        if not cookie or not re.fullmatch("[0-9a-f]{64}", cookie.value):
+            raise APIError(403, "access_denied")
+        digest = hashlib.sha256(cookie.value.encode()).digest()
+        owner = db.execute("""SELECT o.buyer_id,v.owner_digest FROM online_orders v
+                              JOIN orders o USING(order_ref) WHERE order_ref=?""", (ref,)).fetchone()
+        if not owner or not hmac.compare_digest(owner[1], digest):
+            raise APIError(403, "access_denied")
+        return owner[0]
+
+    def read_online(self, path):
+        source = self.reader_transport(browser=True)
+        data, _ = self.read_json_request()
+        ref = checked_text(data, "order_ref", required=False, max_length=64)
+        cfg = self.service.config
+        if path == "/api/redeem":
+            with write_db(cfg.db_path) as db:
+                principal = self.order_owner(db, ref)
+                status = activation_v2.redeem_v2(
+                    db, principal, ref, data.get("code"), source,
+                    cfg.activation_key(), kid=cfg.key_id)
+            # 失败/限流也必须提交。禁止在写事务内抛 HTTP 异常回滚计数。
+            if status != 200:
+                raise APIError(status, "access_denied")
+            return self.send_json(200, {"ok": True})
+        name = checked_text(data, "book_key")
+        book = cfg.books.get(name)
+        if not book or not book.edition:
+            raise APIError(404, "not_online")
+        with read_db(cfg.db_path) as db:
+            allowed = bool(ref) and activation_v2.granted(
+                db, self.order_owner(db, ref), ref, name, book.edition)
+        try:
+            result = online_reader.chapter(cfg.book_dir, book.filename, name, book.edition,
+                                           data.get("number"), cfg.content_key(), allowed)
+        except (ValueError, OSError, TypeError, KeyError, IndexError) as exc:
+            raise APIError(403, "access_denied") from exc
+        self.send_json(200, result)
+
     def dispatch_get(self) -> None:
         location = urlsplit(self.path)
 
@@ -2153,6 +2330,14 @@ class OrderHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError) as exc:
             raise APIError(400, "invalid_query") from exc
 
+        if not self.service.config.offline_fixture and location.path != "/health":
+            self.reader_transport()
+        if location.path == "/read":
+            name = single_query_value(query, "book")
+            book = self.service.config.books.get(name)
+            if not book or not book.edition:
+                raise APIError(404, "not_online")
+            return self.send_html(200, online_reader.page(name, book.title))
         if location.path == "/buy":
             content = self.service.landing_page(
                 single_query_value(query, "book"),
@@ -2182,6 +2367,8 @@ class OrderHandler(BaseHTTPRequestHandler):
             return
 
         if location.path == "/api/activation":
+            if not self.service.config.offline_fixture:
+                raise APIError(405, "use_authenticated_post")
             result = self.service.query_activation(
                 single_query_value(query, "order_ref"),
                 single_query_value(query, "token"),
@@ -2226,22 +2413,18 @@ class OrderHandler(BaseHTTPRequestHandler):
         卖家确认到账后再把状态推到 paid 并出书。
         """
         payload, _raw = self.read_json_request()
-        book_key = str(payload.get("book_key") or "").strip()
-        buyer_id = str(payload.get("buyer_id") or "").strip()
-        ref_code = str(payload.get("ref") or "").strip()
-
-        book = self.service.config.books.get(book_key)
-        if book is None:
-            raise APIError(404, "book_not_found", "这本书不存在或已下架")
-        if not buyer_id:
-            raise APIError(400, "buyer_required", "请先填写邮箱或昵称")
-        if len(buyer_id) > 320:
-            raise APIError(400, "buyer_too_long", "邮箱或昵称太长")
+        cfg = self.service.config
+        book_key = checked_text(payload, "book_key", max_length=255).strip()
+        buyer_id = checked_text(payload, "buyer_id", max_length=255).strip()
+        ref_code = checked_text(payload, "ref", required=False, max_length=64).strip()
+        book = cfg.books.get(book_key)
+        if not book or not book.edition:
+            raise APIError(409, "online_edition_required", "新订单须配置在线版次")
+        cfg.content_key()
         if ref_code and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ref_code):
             raise APIError(400, "bad_ref", "推广码格式不对")
-
-        # 订单号：ORD + 年月日 + 8 位随机，符合 pay_qr.ORDER_REF_RE（大写字母数字，>=6 位）
-        order_ref = "ORD" + now_bj().strftime("%Y%m%d") + uuid.uuid4().hex[:8].upper()
+        order_ref = "ORD" + now_bj().strftime("%Y%m%d") + uuid.uuid4().hex.upper()
+        owner = secrets.token_hex(32)
         created_at = now_text()
 
         with write_db(self.service.config.db_path) as conn:
@@ -2272,6 +2455,12 @@ class OrderHandler(BaseHTTPRequestHandler):
                 ),
             )
 
+            conn.execute("INSERT INTO online_orders VALUES (?,?,?,?,?)",
+                         (order_ref, book.edition, hashlib.sha256(owner.encode()).digest(),
+                          cfg.channel, cfg.merchant))
+
+        self._checkout_cookie = (f"__Host-read-{order_ref}={owner}; Path=/; HttpOnly; Secure; "
+                                 "SameSite=Strict; Max-Age=2592000")
         self.send_json(200, {
             "ok": True,
             "order_ref": order_ref,
@@ -2282,6 +2471,18 @@ class OrderHandler(BaseHTTPRequestHandler):
 
     def dispatch_post(self) -> None:
         location = urlsplit(self.path)
+
+        if location.path in ("/api/redeem", "/api/chapter"):
+            return self.read_online(location.path)
+        if not self.service.config.offline_fixture:
+            self.reader_transport(browser=location.path in ("/api/create-order", "/api/claim-paid"))
+            if location.path == "/api/activation":
+                data, _ = self.read_json_request()
+                auth = self.headers.get_all("Authorization", [])
+                if len(auth) != 1 or not auth[0].startswith("Bearer "):
+                    raise APIError(401, "unauthorized")
+                result = self.service.query_activation(checked_text(data, "order_ref"), auth[0][7:])
+                return self.send_json(200, result)
 
         if location.path == "/api/create-order":
             self.handle_create_order()
@@ -2304,24 +2505,14 @@ class OrderHandler(BaseHTTPRequestHandler):
                 db = self.service.config.db_path
                 if not db:
                     raise APIError(503, "no_orders_db")
-                ref = str(payload.get("order_ref") or "").strip()
-                # 金额兜底：买家页没带金额时，用订单表里的真实金额，
-                # 否则卖家看到「¥0.00」根本没法核对到账。
-                amt = int(payload.get("amount_cents") or 0)
-                if amt <= 0:
-                    try:
-                        with read_db(db) as _c:
-                            _row = _c.execute(
-                                "SELECT amount_cents FROM orders WHERE order_ref=?",
-                                (ref,)).fetchone()
-                        if _row:
-                            amt = int(_row[0])
-                    except Exception:
-                        amt = 0
+                ref = checked_text(payload, "order_ref", max_length=64)
+                with read_db(db) as c:
+                    buyer = self.order_owner(c, ref)
+                    order = find_order(c, ref)
+                if order["status"] != "unpaid":
+                    raise APIError(409, "order_not_unpaid")
                 r = _pqr.claim_paid(
-                    db, ref,
-                    buyer_id=str(payload.get("buyer_id") or "")[:64],
-                    amount_cents=amt,
+                    db, ref, buyer_id=buyer, amount_cents=order["amount_cents"],
                     channel=str(payload.get("channel") or ""),
                     note=str(payload.get("note") or ""),
                 )
@@ -2340,7 +2531,13 @@ class OrderHandler(BaseHTTPRequestHandler):
 
         payload, raw = self.read_json_request()
 
-        if location.path == "/api/pay/callback":
+        if not self.service.config.offline_fixture:
+            signatures = self.headers.get_all("X-Callback-Signature", [])
+            if len(signatures) != 1:
+                raise APIError(401, "bad_sign")
+            result = self.service.accept_callback(raw.encode(), signatures[0],
+                                                  refund=location.path == "/api/refund/callback")
+        elif location.path == "/api/pay/callback":
             result = self.service.pay_callback(payload, raw)
         else:
             result = self.service.refund_callback(payload)
@@ -3054,83 +3251,9 @@ def reference_stat_signature(
 
 
 def load_commercialize_references() -> dict[str, Callable[..., str]]:
-    """
-    可选的真实源码对照测试。
-
-    只读取本脚本同目录下受信任的 commercialize.py，
-    不 import、不执行其 CLI 入口和模块级业务代码。
-    两个函数必须是独立的纯函数。
-    """
-    source_path = Path(__file__).resolve().with_name(
-        "commercialize.py"
-    )
-
-    if not source_path.is_file():
-        return {}
-
-    source = source_path.read_text(encoding="utf-8-sig")
-    tree = ast.parse(source, filename=str(source_path))
-
-    names = {
-        "make_activation",
-        "make_stat_signature",
-    }
-
-    definitions = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in names
-    ]
-
-    found_names = {node.name for node in definitions}
-    missing = names - found_names
-
-    if missing:
-        raise AssertionError(
-            "commercialize.py 缺少函数："
-            + ", ".join(sorted(missing))
-        )
-
-    for node in definitions:
-        if node.decorator_list:
-            raise AssertionError(
-                f"不能独立提取带装饰器的函数：{node.name}"
-            )
-
-    module = ast.Module(
-        body=definitions,
-        type_ignores=[],
-    )
-
-    namespace: dict[str, Any] = {
-        "__builtins__": {
-            "str": str,
-            "bytes": bytes,
-            "int": int,
-            "list": list,
-            "dict": dict,
-            "tuple": tuple,
-            "len": len,
-        },
-        "hmac": hmac,
-        "hashlib": hashlib,
-        "json": json,
-    }
-
-    compiled = compile(
-        module,
-        str(source_path),
-        "exec",
-        dont_inherit=True,
-    )
-
-    exec(compiled, namespace, namespace)
-
-    return {
-        name: namespace[name]
-        for name in names
-    }
+    """正常导入真实出书模块，避免 AST 提取遗漏依赖。"""
+    from commercialize import make_activation, make_stat_signature
+    return {"make_activation": make_activation, "make_stat_signature": make_stat_signature}
 
 
 class TestContext:
@@ -3155,6 +3278,7 @@ class TestContext:
         self.config = Config(
             db_path=self.db_path,
             aff_db_path=self.aff_db_path,
+            offline_fixture=True,
             pay_secret=secrets.token_hex(32),
             act_secret=secrets.token_hex(32),
             order_token=secrets.token_urlsafe(32),
@@ -4186,6 +4310,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="使用临时 SQLite 库运行自动测试",
     )
 
+    commands.add_parser("drain", help="补跑订单待办，按业务键幂等")
     sim = commands.add_parser(
         "sim-pay",
         help="模拟支付成功回调，会写入指定订单库和分销库",
@@ -4232,6 +4357,13 @@ def run_serve(
     host: str,
     port: int,
 ) -> int:
+    parsed = urlsplit(config.origin)
+    if (host != "127.0.0.1" or config.offline_fixture or parsed.scheme != "https"
+            or not parsed.hostname or parsed.username is not None or parsed.path
+            or parsed.query or parsed.fragment):
+        raise ConfigError("仅允许回环代理及固定 EBOOK_READER_ORIGIN HTTPS 来源")
+    if any(b.edition for b in config.books.values()):
+        config.content_key()
     init_db(config.db_path)
 
     factory = production_engine_factory(
@@ -4255,7 +4387,8 @@ def run_serve(
                 f"AffiliateEngine 缺少必要方法：{method}"
             )
 
-    del engine
+    engine.close()
+    service.drain_events()
 
     if not config.payment_url:
         LOG.warning(
@@ -4411,6 +4544,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        if args.command == "drain":
+            config = Config.from_env(args.db, require_secrets=False)
+            init_db(config.db_path)
+            service = OrderService(config, production_engine_factory(
+                config.aff_db_path, config.settings_db_path))
+            print_json({"processed": service.drain_events()})
+            return 0
         if args.command == "serve":
             config = Config.from_env(
                 args.db,
