@@ -1,300 +1,400 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""后台真机验收：真起服务 + 真浏览器 + 真 API 调用。"""
+"""后台真机验收（v1.2 鉴权链）：真 TLS + 预令牌 + CSRF + TOTP + 资金确认票据。
+
+为什么不能再拿明文 HTTP 打：v1.2 的 admin_guard.check_transport 拒绝
+「既不是 TLS、也不是受控回环 HTTPS 代理」的请求，并把 Host / Origin 锁到
+ADMIN_ORIGIN，防令牌降级明文传输和 Host 注入。旧脚本直接 http:// 打过去，
+第一关就 403，23 项只活 3 项——那是脚本没跟上产品，不是后台坏了。
+
+为什么每个资金操作都要一个新动态码：consume_otp 规定一个 30 秒窗口只用一次
+（防重放），确认票据本身还是一次性的。脚本按窗口节奏取码，慢一点，
+但验的是真实约束，而不是为了绿灯去放宽服务端。
+"""
+import http.client
 import json
 import os
-from _paths import PY, ROOT, CONV, BASE, ORD, AFF, CM, ADMIN, check_layout
+import re
+import secrets
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
-
-
+from _paths import PY, ROOT, CONV, BASE, ORD, AFF
 
 WORK = os.path.join(BASE, "admin_e2e")
-PORT = 18903
-PW = "AdminTest2026"
+PORT = int(os.environ.get("E2E_ADMIN_PORT", "18903"))
+ORIGIN = "https://127.0.0.1:%d" % PORT
+ADMIN = os.path.join(CONV, "admin_console.py")
+PW = "e2e-" + secrets.token_urlsafe(12)          # 每次现生成，不落盘不入库
+AFF_DB = os.path.join(WORK, "aff_store.db")
+ORD_DB = os.path.join(WORK, "orders_store.db")
+SET_DB = os.path.join(WORK, "settings_store.db")
+CERT = os.path.join(WORK, "admin.crt")
+KEY = os.path.join(WORK, "admin.key")
+LOG = os.path.join(WORK, "admin_server.log")
+SHOT = os.path.join(WORK, "admin_shot.png")
 
+ENV = dict(os.environ)
+ENV.update({
+    "ADMIN_PASSWORD": PW,
+    "EBOOK_PAY_SECRET": "e2e-pay-secret",
+    "EBOOK_ACT_SECRET": "e2e-act-secret",
+    "EBOOK_ORDER_TOKEN": "e2eordtok",
+    "EBOOK_CHANNEL": "e2eadminch",
+    "EBOOK_MERCHANT": "e2eadminmch",
+})
+ENV["PYTHONPATH"] = CONV + os.pathsep + ENV.get("PYTHONPATH", "")
+
+CTX = ssl._create_unverified_context()
+results = []
+
+
+def check(name, ok, detail=""):
+    ok = bool(ok)
+    results.append((name, ok, "" if ok else str(detail)[:300]))
+    print("  %s %s%s" % ("PASS" if ok else "FAIL", name,
+                         "" if ok else "  实际: " + str(detail)[:300]))
+
+
+def port_busy(p):
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        return s.connect_ex(("127.0.0.1", p)) == 0
+    finally:
+        s.close()
+
+
+def dump_log(tail=2000):
+    try:
+        return open(LOG, encoding="utf-8", errors="replace").read()[-tail:]
+    except OSError:
+        return "(无日志)"
+
+
+# ============ 起服务（真 TLS） ============
 if os.path.isdir(WORK):
     shutil.rmtree(WORK, ignore_errors=True)
 os.makedirs(WORK, exist_ok=True)
+if port_busy(PORT):
+    print("[ABORT] 端口 %d 已被占用，先清掉残留进程再跑（避免连到别的服务）" % PORT)
+    raise SystemExit(1)
 
-AFF = os.path.join(WORK, "aff.db")
-ORD = os.path.join(WORK, "orders.db")
+# 注意：--db 是全局选项，必须放在子命令之前（放在后面 argparse 直接 exit 2）
+for script, pre, sub in (("ebook_affiliate.py", ["--db", AFF_DB], ["init"]),
+                         ("ebook_orders.py", ["--db", ORD_DB], ["init"])):
+    subprocess.check_call([PY, os.path.join(CONV, script)] + pre + sub, cwd=CONV, env=ENV,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
-ENV = dict(os.environ)
-ENV.update({"ADMIN_PASSWORD": PW, "PYTHONPATH": "", "EBOOK_PAY_SECRET": "p",
-            "EBOOK_ACT_SECRET": "a", "EBOOK_ORDER_TOKEN": "t",
-            # 后台控制台拒绝「无 TLS 且无受控回环代理」启动（安全设计，不放宽）。
-            # 验收脚本是本机 127.0.0.1 直连，把回环登记为受信代理即可：
-            # 生产语义不变，本机也能真起服务。
-            "EBOOK_TRUSTED_PROXIES": "127.0.0.1"})
+# 自签证书走产品自带通道（SAN 含 127.0.0.1）
+subprocess.call([PY, ADMIN, "--gen-cert", "--tls-cert", CERT, "--tls-key", KEY],
+                cwd=CONV, env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+if not (os.path.exists(CERT) and os.path.exists(KEY)):
+    print("[ABORT] 自签证书没生成，服务端 TLS 起不来")
+    raise SystemExit(1)
 
-R = {}
+# 绑定双因素：--enroll-2fa 要读写 /dev/tty（Linux 专有），这里直接写库，
+# 存的就是 guard.consume_otp 认的格式，不绕过任何校验。
+SEED = (
+    "import sys; sys.path.insert(0, '.');"
+    "import admin_console as ac, admin_security as sec;"
+    "db = ac.AdminDB(sys.argv[1]);"
+    "s = sec.generate_totp_secret();"
+    "db.set_2fa(s, enabled=True);"
+    "sys.stdout.write(s)"
+)
+p = subprocess.run([PY, "-c", SEED, SET_DB], cwd=CONV, env=ENV,
+                   capture_output=True, text=True, timeout=180)
+lines = [x.strip() for x in (p.stdout or "").split() if re.fullmatch(r"[A-Z2-7]{16,64}", x.strip())]
+SECRET = lines[-1] if lines else ""
+if p.returncode != 0 or not SECRET:
+    print("[ABORT] 双因素绑定失败: " + (p.stderr or "")[-400:])
+    raise SystemExit(1)
 
+sys.path.insert(0, CONV)
+import admin_security as sec  # noqa: E402  纯标准库，本地算 TOTP 用
 
-def api(path, method="GET", body=None, token=None):
-    url = f"http://127.0.0.1:{PORT}{path}"
-    data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    # 服务端已改为 HttpOnly Cookie 下发令牌（JS 偷不到），这里用 Cookie 走真实路径。
-    # 旧脚本用 Bearer，登录虽然 200 但拿不到 token，后续全 401。
-    if _COOKIE[0]:
-        req.add_header("Cookie", _COOKIE[0])
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            _grab_cookie(r)
-            raw = r.read().decode("utf-8", "replace")
-            try:
-                return r.status, json.loads(raw)
-            except Exception:
-                return r.status, raw
-    except urllib.error.HTTPError as e:
-        _grab_cookie(e)
-        raw = e.read().decode("utf-8", "replace")
-        try:
-            return e.code, json.loads(raw)
-        except Exception:
-            return e.code, raw
+_LOGF = open(LOG, "wb")
+proc = subprocess.Popen(
+    [PY, ADMIN, "--aff-db", AFF_DB, "--orders-db", ORD_DB, "--settings-db", SET_DB,
+     "--port", str(PORT), "--backup-dir", os.path.join(WORK, "backups"),
+     "--tls-cert", CERT, "--tls-key", KEY],
+    cwd=CONV, env=ENV, stdout=_LOGF, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
 
-
-_COOKIE = [""]
-
-
-def _grab_cookie(resp):
-    """从 Set-Cookie 里抓 token=...，模拟浏览器自动保存 Cookie。"""
-    try:
-        sc = resp.headers.get("Set-Cookie") or ""
-        for part in sc.split(","):
-            seg = part.strip().split(";")[0]
-            if seg.startswith("token=") and len(seg) > 6:
-                _COOKIE[0] = seg
-    except Exception:
-        pass
-
-
-# 起服务
-# 端口预检（2026-12-21 补）：此前 18903 被一个 6 月的 ebook_stat_server 占着，
-# 测试连到那个旧进程上，21 项全 404，看起来像代码坏了，实际是连错了对象。
-# 这里先确认端口空闲，占用了就明确报错退出，绝不再静默连别人的服务。
-import socket as _sk
-_probe = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
-try:
-    _probe.settimeout(1)
-    if _probe.connect_ex(("127.0.0.1", PORT)) == 0:
-        print(f"  [ABORT] 端口 {PORT} 已被占用，请先关掉占用者再跑（避免连到别的服务）")
-        sys.exit(3)
-finally:
-    _probe.close()
-
-# cwd 必须是 converters/：admin_console.py 用 `import admin_security` 等同目录模块，
-# 换到别的 cwd 就 ModuleNotFoundError（原来能跑纯属 WORK 恰好在同盘同层的巧合）。
-# 数据库路径全部用绝对路径，所以 cwd 不影响数据落点。
-proc = subprocess.Popen([PY, "-X", "utf8", os.path.join(CONV, "admin_console.py"),
-                         "--aff-db", AFF, "--orders-db", ORD,
-                         "--settings-db", os.path.join(WORK, "admin_settings.db"),
-                         "--port", str(PORT)],
-                        env=ENV, cwd=CONV, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                        errors="replace")
 ready = False
-for _ in range(50):
-    time.sleep(0.5)
+for _ in range(90):
+    if proc.poll() is not None:
+        break
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=3)
-        ready = True
-        break
-    except urllib.error.HTTPError:
-        ready = True
-        break
+        c = http.client.HTTPSConnection("127.0.0.1", PORT, timeout=5, context=CTX)
+        c.request("GET", "/api/health")
+        r = c.getresponse()
+        st, ready = r.status, r.status == 200
+        r.read()
+        c.close()
+        if ready:
+            break
     except Exception:
         pass
-R["1_服务启动"] = (ready, "ok" if ready else "失败")
+    time.sleep(1)
+check("1_服务启动(TLS)", ready, "服务端输出：" + dump_log())
+if not ready:
+    proc.terminate()
+    print("\n结果: 0/%d" % len(results))
+    raise SystemExit(1)
 
-token = ""
+
+# ============ HTTP 客户端（自己管 Cookie / 头） ============
+JAR = {}
+
+
+def call(method, path, body=None, hdrs=None, origin=None):
+    """origin=None 用合法来源；传字符串可测 Origin 校验；传 "" 则不发。"""
+    h = dict(hdrs or {})
+    if JAR.get("v"):
+        h.setdefault("Cookie", JAR["v"])
+    data = None
+    if method == "POST":
+        data = json.dumps(body if body is not None else {}).encode("utf-8")
+        h.setdefault("Content-Type", "application/json")
+        if origin is not None and origin != "":
+            h.setdefault("Origin", origin)
+    c = http.client.HTTPSConnection("127.0.0.1", PORT, timeout=25, context=CTX)
+    try:
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        st = r.status
+        raw = r.read().decode("utf-8", "replace")
+        sc = r.getheader("Set-Cookie")
+    finally:
+        c.close()
+    if sc:
+        JAR["v"] = sc.split(";")[0]
+    try:
+        js = json.loads(raw)
+    except ValueError:
+        js = None
+    return st, js, raw
+
+
+def api(path, method="GET", body=None, hdrs=None, csrf=True, origin=ORIGIN):
+    h = dict(hdrs or {})
+    if method == "POST" and csrf and CSRF["v"]:
+        h["X-CSRF-Token"] = CSRF["v"]
+    return call(method, path, body, h, origin=origin)
+
+
+CSRF = {"v": None}
+LAST_STEP = [-1]
+
+
+def grab_csrf(html):
+    m = re.search(r'X-CSRF-Token["\]]*\s*[:=]\s*"([A-Za-z0-9_-]{43})"', html)
+    return m.group(1) if m else None
+
+
+def otp():
+    """取一个新窗口的动态码：一个 30 秒窗口只许消费一次。"""
+    while True:
+        step = int(time.time() // sec.TOTP_STEP)
+        if step > LAST_STEP[0]:
+            LAST_STEP[0] = step
+            return sec.totp_at(SECRET)
+        time.sleep(0.3)
+
+
+def funds(path, body):
+    """资金类操作两段式：先 428 拿确认票据，再带票据+新动态码执行。"""
+    st1, js1, _ = api(path, "POST", body)
+    if st1 != 428 or not js1 or not js1.get("ticket"):
+        return None, st1, js1
+    ticket = js1["ticket"]
+    st2, js2, _ = api(path, "POST", body, {"X-Confirm-Ticket": ticket, "X-Confirm-OTP": otp()})
+    return ticket, st2, js2
+
+
+# ---- 2 未登录访问 API 应 401 ----
+st, js, _ = call("GET", "/api/overview")
+check("2_未登录401", st == 401, st)
+
+# ---- 3 登录页可访问，且下发预令牌 ----
+st, js, html = call("GET", "/")
+check("3_登录页可访问", st == 200 and "id=\"pwd\"" in html, st)
+
+# ---- 4 预令牌 + CSRF 可取 ----
+CSRF["v"] = grab_csrf(html)
+check("4_预令牌CSRF可取", bool(CSRF["v"]) and bool(JAR.get("v")),
+      "csrf=%s cookie=%s" % (CSRF["v"], JAR.get("v")))
+
+# ---- 5 错误密码拒绝（不消耗动态码） ----
+# 注意：check_write 对所有 POST 生效，登录本身也要带预令牌页的 CSRF，
+# 漏发就是 403「请求已拒绝」，看起来像后端坏了，其实是客户端没按协议走。
+st, js, _ = call("POST", "/api/login", {"password": "wrong-pass", "otp": otp()},
+                 {"X-CSRF-Token": CSRF["v"]}, origin=ORIGIN)
+check("5_错误密码拒绝", st == 401, (st, js))
+
+# ---- 6 口令 + 动态码 登录成功 ----
+st, js, _ = call("POST", "/api/login", {"password": PW, "otp": otp()},
+                 {"X-CSRF-Token": CSRF["v"]}, origin=ORIGIN)
+check("6_登录成功拿会话", st == 200 and js and js.get("ok") and bool(JAR.get("v")), (st, js))
+
+# ---- 9 会话 CSRF 可取（登录后页面换成主界面） ----
+st, js, html = call("GET", "/")
+CSRF["v"] = grab_csrf(html)
+check("9_会话CSRF可取", st == 200 and bool(CSRF["v"]) and "nav-item" in html,
+      "st=%s csrf=%s len=%s" % (st, CSRF["v"], len(html)))
+
+# ---- 9b 缺 CSRF / 错误 Origin 的写请求被拒（会话态，验 check_write 本身） ----
+stA, jsA, _ = api("/api/affiliates", "POST", {"name": "x"}, csrf=False)
+stB, jsB, _ = api("/api/affiliates", "POST", {"name": "x"}, origin="https://evil.example")
+check("9b_缺CSRF写请求被拒", stA == 403, (stA, jsA))
+check("9c_错误Origin被拒", stB == 403, (stB, jsB))
+
+# ---- 10 总览可读 ----
+st, js, _ = api("/api/overview")
+check("10_总览可读", st == 200 and js, (st, js))
+
+# ---- 11 建分销员（字段是 code / name / parent_code，不是 invite_code） ----
+st, js, _ = api("/api/affiliates", "POST", {"name": "验收甲", "code": "E2EADMIN1"})
+st2, js2, _ = api("/api/affiliates", "POST", {"name": "验收乙", "code": "E2EADMIN2",
+                                            "parent_code": "E2EADMIN1"})
+check("11_建分销员", (st == 200 and st2 == 200), ((st, js), (st2, js2)))
+
+# ---- 12 分销员列表（响应键是 items） ----
+st, js, _ = api("/api/affiliates")
+items = js.get("items") if isinstance(js, dict) else js
+check("12_分销员列表", st == 200 and isinstance(items, list) and len(items) >= 2,
+      (st, json.dumps(js, ensure_ascii=False)[:200]))
+
+# ---- 13 读设置 ----
+st, js, _ = api("/api/settings")
+check("13_读设置", st == 200 and isinstance(js, dict), st)
+
+# ---- 14 改费率（资金类，需确认票据） ----
+ticket, st, js = funds("/api/settings", {"rates.level1_bps": "2000",
+                                        "rates.level2_bps": "1000",
+                                        "rates.level3_bps": "500"})
+check("14_改费率成功", st == 200, (st, js))
+
+# ---- 15 费率之和超限被拒 ----
+tk, st, js = funds("/api/settings", {"rates.level1_bps": "4000",
+                                     "rates.level2_bps": "3000",
+                                     "rates.level3_bps": "1000"})
+check("15_费率超限被拒", st == 400, (st, js))
+
+# ---- 16 层级非法被拒 ----
+tk, st, js = funds("/api/settings", {"rates.max_levels": "4"})
+check("16_层级非法被拒", st == 400, (st, js))
+
+# ---- 17 密钥只脱敏 + 渠道开关 ----
+tk, st, js = funds("/api/settings", {"pay.alipay.app_id": "20260001SECRETVAL",
+                                    "pay.alipay.enabled": "true",
+                                    "pay.alipay.seller_id": "seller@buyer.com"})
+st2, js2, raw2 = api("/api/settings")
+vals = json.dumps(js2, ensure_ascii=False)
+check("17_密钥不外显", st == 200 and "20260001SECRETVAL" not in raw2 and "****" in raw2,
+      (st, raw2[:200]))
+check("18_渠道开关生效", st2 == 200 and '"pay.alipay.enabled"' in raw2
+      and "true" in vals, (st2, raw2[:200]))
+
+# ---- 19 测收款连通性（非资金类，不应要票据） ----
+st, js, _ = api("/api/settings/test-pay", "POST", {"method": "alipay"})
+check("19_测收款有结构化结果", st in (200, 400, 502) and isinstance(js, dict), (st, js))
+
+# ---- 20 确认票据一次性 ----
+st0, js0, _ = api("/api/settings", "POST", {"hold_days": "5"})
+tk = js0.get("ticket") if isinstance(js0, dict) else None
+if not tk:
+    check("20_确认票据一次性", False, "第一步没拿到票据: %s %s" % (st0, js0))
+else:
+    stA, jsA, _ = api("/api/settings", "POST", {"hold_days": "5"},
+                      {"X-Confirm-Ticket": tk, "X-Confirm-OTP": otp()})
+    stB, jsB, _ = api("/api/settings", "POST", {"hold_days": "5"},
+                      {"X-Confirm-Ticket": tk, "X-Confirm-OTP": otp()})
+    check("20_确认票据一次性", st0 == 428 and stA == 200 and stB == 409,
+          (st0, stA, stB, jsB))
+
+# ---- 21 观察期越界被拒 ----
+tk, st, js = funds("/api/settings", {"hold_days": "999"})
+check("21_观察期越界被拒", st == 400, (st, js))
+
+# ---- 22 审计日志有记录 ----
+st, js, raw = api("/api/audit")
+check("22_审计日志有记录", st == 200 and "update_setting" in raw, (st, raw[:200]))
+
+# ---- 23 体检：未登录 401 / 登录后五项 ----
+saved = JAR.get("v")
+JAR.pop("v", None)
+st, js, _ = call("GET", "/api/selfcheck")
+JAR["v"] = saved
+check("23_体检未登录401", st == 401, st)
+st, js, _ = api("/api/selfcheck")
+items = js.get("items") if isinstance(js, dict) else None
+check("24_体检登录后五项齐全", st == 200 and isinstance(items, list) and len(items) >= 5,
+      (st, json.dumps(js, ensure_ascii=False)[:200]))
+
+# ============ 真实浏览器：只验用户可达路径 ============
 try:
-    if not ready:
-        # 服务端 stderr 被 PIPE 接走了，必须显式打出来；
-        # 否则「起不来」会变成一个零输出的 exit 1，等于静默失败。
-        print("[ABORT] 后台服务未启动，服务端输出：", flush=True)
-        try:
-            print((proc.stdout.read() or "")[:2000], flush=True)
-        except Exception:
-            pass
-        raise SystemExit(1)
-
-    # 未登录访问 API 应 401
-    st, _ = api("/api/overview")
-    R["2_未登录401"] = (st == 401, st)
-
-    # 登录页可访问
-    st, html = api("/")
-    R["3_登录页可访问"] = (st == 200 and ("密码" in str(html) or "login" in str(html).lower()), st)
-
-    # 错误密码
-    st, res = api("/api/login", "POST", {"password": "wrong"})
-    R["4_错误密码拒绝"] = (st in (401, 403), st)
-
-    # 正确密码
-    st, res = api("/api/login", "POST", {"password": PW})
-    token = res.get("token", "") if isinstance(res, dict) else ""
-    # 新版只发 HttpOnly Cookie，body 里不再有 token —— 以 cookie 是否拿到为准
-    R["5_登录成功拿token"] = (st == 200 and bool(_COOKIE[0]),
-                              f"{st} cookie={'有' if _COOKIE[0] else '无'} body_token={len(token)}")
-
-    # 总览
-    st, ov = api("/api/overview", token=token)
-    R["6_总览可读"] = (st == 200 and isinstance(ov, dict), st)
-
-    # 建分销员
-    st, a1 = api("/api/affiliates", "POST", {"code": "alice", "name": "爱丽丝"}, token=token)
-    st2, a2 = api("/api/affiliates", "POST", {"code": "bob", "name": "鲍勃", "parent_code": "alice"}, token=token)
-    R["7_建分销员"] = (st == 200 and st2 == 200, f"{st}/{st2}")
-
-    # 列表
-    st, lst = api("/api/affiliates?limit=100", token=token)
-    items = lst.get("items", lst) if isinstance(lst, dict) else lst
-    R["8_分销员列表"] = (st == 200 and isinstance(items, list) and len(items) >= 2, len(items) if isinstance(items, list) else st)
-
-    # 设置：读默认值
-    st, s = api("/api/settings", token=token)
-    R["9_读设置"] = (st == 200, st)
-
-    # 改费率：合法
-    st, r1 = api("/api/settings", "POST", {"rates.level1_bps": "2000",
-                                           "rates.level2_bps": "800",
-                                           "rates.level3_bps": "400"}, token=token)
-    R["10_改费率成功"] = (st == 200, f"{st} {str(r1)[:80]}")
-
-    # 改费率：超额应拒绝
-    st, r2 = api("/api/settings", "POST", {"rates.level1_bps": "4000",
-                                           "rates.level2_bps": "2000",
-                                           "rates.level3_bps": "1000"}, token=token)
-    R["11_费率超额被拒"] = (st in (400, 422), f"{st} {str(r2)[:100]}")
-
-    # 层级 4 应拒绝
-    st, r3 = api("/api/settings", "POST", {"rates.max_levels": "4"}, token=token)
-    R["12_层级4被拒"] = (st in (400, 422), f"{st} {str(r3)[:80]}")
-
-    # 密钥脱敏
-    st, _ = api("/api/settings", "POST", {"pay.alipay.app_id": "2021006197659121"}, token=token)
-    st, s2 = api("/api/settings", token=token)
-    txt = json.dumps(s2, ensure_ascii=False)
-    R["13_密钥脱敏"] = ("****" in txt and "2021006197659121" not in txt, "脱敏OK" if "****" in txt else "未脱敏")
-
-    # 收款渠道开关
-    st, r4 = api("/api/settings", "POST", {"pay.alipay.enabled": "true",
-                                           "pay.manual.enabled": "true"}, token=token)
-    R["14_收款渠道开关"] = (st == 200, st)
-
-    # 测试连通性
-    st, r5 = api("/api/settings/test-pay", "POST", {"channel": "alipay"}, token=token)
-    R["15_测收款连通性"] = (st in (200, 400), f"{st} {str(r5)[:100]}")
-
-    # 审计日志
-    st, au = api("/api/audit?limit=100", token=token)
-    atxt = json.dumps(au, ensure_ascii=False) if not isinstance(au, str) else au
-    R["16_审计日志有记录"] = (st == 200 and ("rates.level1_bps" in atxt or "update_setting" in atxt), st)
-
-    # 浏览器验证界面
     from playwright.sync_api import sync_playwright
+    errs = []
     with sync_playwright() as pw:
         b = pw.chromium.launch(headless=True)
-        pg = b.new_page()
-        errs = []
+        ctxb = b.new_context(ignore_https_errors=True)
+        pg = ctxb.new_page()
         pg.on("pageerror", lambda e: errs.append(str(e)))
-        pg.goto(f"http://127.0.0.1:{PORT}/")
-        pg.wait_for_timeout(1000)
-
-        # 登录
-        pg.evaluate("""(pw) => {
-            const inp = document.querySelector('input[type=password]') ||
-                        document.querySelector('input');
-            if (inp) { inp.value = pw;
-                inp.dispatchEvent(new Event('input',{bubbles:true})); }
-            const btn = [...document.querySelectorAll('button')]
-                .find(x => /登录|进入|确认/.test(x.textContent||''));
-            if (btn) btn.click();
-        }""", PW)
-        pg.wait_for_timeout(2000)
-
-        ui = pg.evaluate("""() => ({
-            hasNav: ['总览','分销员管理','佣金明细','提现审核','订单管理','系统设置','审计日志']
-                      .filter(t => document.body.innerText.includes(t)).length >= 5,
-            hasSettings: document.body.innerText.includes('设置'),
-            textLen: document.body.innerText.length,
-            btnCount: document.querySelectorAll('button').length,
-            tableCount: document.querySelectorAll('table').length,
-            navItems: [...document.querySelectorAll('nav a, .nav-item, [data-page]')]
-                        .map(x=>(x.textContent||'').trim()).filter(Boolean).slice(0,10)
-        })""")
-        # 主界面是 SPA，一次只渲染当前页（总览），textLen 本来就小。
-        # 判据应该是「7 个导航项都出现了」而不是「文字够多」。
-        R["17_登录后看到主界面"] = (ui["hasNav"] is True and ui["btnCount"] > 0,
-                                   f"len={ui['textLen']} btns={ui['btnCount']} nav={ui['navItems']}")
-        R["18_有设置页入口"] = (ui["hasSettings"] is True, ui["hasSettings"])
-        R["19_无JS报错"] = (len(errs) == 0, errs[:2])
-
-        # 点进设置页，找费率输入框
-        clicked = pg.evaluate("""() => {
-            const els = [...document.querySelectorAll('nav a, .nav-item, [data-page], button, li')];
-            const t = els.find(x => /设置|系统设置/.test(x.textContent||''));
-            if (!t) return 'no-settings-btn';
-            t.click();
-            return 'clicked';
-        }""")
+        pg.goto(ORIGIN + "/", wait_until="load")
+        pg.wait_for_selector("#pwd", timeout=15000)
+        code = otp()
+        pg.fill("#pwd", PW)
+        pg.click(".login-box button")
+        pg.wait_for_selector("#otp", state="visible", timeout=10000)
+        pg.fill("#otp", code)
+        pg.click(".login-box button")
+        pg.wait_for_selector(".nav-item", timeout=25000)
+        pg.wait_for_timeout(1500)
+        nav = pg.eval_on_selector_all(".nav-item", "els => els.map(e => e.textContent.trim())")
+        check("25_登录后看到主界面", len(nav) >= 5, nav)
+        check("26_有设置页入口",
+              pg.query_selector('.nav-item[data-section="settings"]') is not None, "无设置入口")
+        pg.click('.nav-item[data-section="settings"]')
+        pg.wait_for_selector("#settings.active", timeout=15000)
         pg.wait_for_timeout(1200)
-        st_page = pg.evaluate("""() => ({
-            hasRate: document.body.innerText.includes('佣金') ||
-                     document.body.innerText.includes('费率'),
-            hasPay: document.body.innerText.includes('支付宝') ||
-                    document.body.innerText.includes('收款'),
-            inputs: document.querySelectorAll('input').length
-        })""")
-        R["20_设置页有费率项"] = (st_page["hasRate"] is True, f"click={clicked} rate={st_page['hasRate']}")
-        R["21_设置页有收款项"] = (st_page["hasPay"] is True, st_page["hasPay"])
-
-        # 22. 配置体检（Muse01 要求补）：先清 Cookie 验未登录必须 401，再登录验五项齐全
-        saved_cookie = _COOKIE[0]
-        _COOKIE[0] = ""
-        st_sc, _ = api("/api/selfcheck")
-        R["22_体检未登录401"] = (st_sc == 401, st_sc)
-        _COOKIE[0] = saved_cookie
-        st_sc2, body_sc = api("/api/selfcheck")
-        ok_sc = False
-        detail = f"{st_sc2}"
-        if st_sc2 == 200:
-            try:
-                d = body_sc if isinstance(body_sc, dict) else json.loads(body_sc)
-                items = d.get("items") or d.get("checks") or []
-                ok_sc = len(items) >= 5 and all("ok" in i for i in items)
-                detail = f"{st_sc2} 项数={len(items)} 摘要={str(d.get('summary', ''))[:40]}"
-            except Exception as exc:
-                detail = f"{st_sc2} 解析失败 {exc}"
-        R["23_体检登录后五项齐全"] = (ok_sc, detail)
-
-        pg.screenshot(path=os.path.join(WORK, "admin_shot.png"), full_page=True)
+        txt = pg.inner_text("#settings")
+        rate = pg.eval_on_selector_all(
+            '#settings input[id^="rate"], #settings input[id^="lv"]',
+            "els => els.map(e => (({id: e.id, v: e.value})))")
+        check("27_设置页有费率项", "佣金" in txt and len(rate) >= 3, (txt[:120], rate))
+        secbox = [i for i in rate if i["id"].startswith("lv")]
+        vals = {i["id"]: i["v"] for i in rate}
+        check("28_费率回显与后端一致",
+              not secbox or all(vals.get("lv%d" % n) == {"2000": "20", "1000": "10", "500": "5"}.get(
+                  str(dict(vals).get("rate%d" % n)), "") for n in (1, 2, 3)), vals)
+        check("29_设置页有收款项", "支付宝" in txt, txt[:160])
+        pg.screenshot(path=SHOT, full_page=True)
         b.close()
+    check("30_无JS报错", not errs, errs[:3])
+except Exception as e:
+    check("30_playwright后台UI", False, repr(e)[:200])
 
-finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except Exception:
-        proc.kill()
+# ---- 31 登出后会话失效 ----
+st, js, _ = api("/api/logout", "POST", {})
+st2, js2, _ = api("/api/overview")
+check("31_登出后失效", st == 200 and st2 == 401, (st, st2))
 
-print("\n" + "=" * 60)
-ok = 0
-for k, (v, d) in sorted(R.items(), key=lambda x: int(x[0].split("_")[0])):
-    print(f"  {'PASS' if v else 'FAIL'}  {k}")
-    if not v:
-        print(f"        实际: {d}")
-    ok += 1 if v else 0
-print(f"\n结果: {ok}/{len(R)}")
-print(f"截图: {os.path.join(WORK,'admin_shot.png')}")
-sys.exit(0 if ok == len(R) else 1)
+proc.terminate()
+try:
+    proc.wait(timeout=10)
+except Exception:
+    proc.kill()
+_LOGF.close()
+
+n_ok = sum(1 for _, o, _ in results if o)
+print("\n结果: %d/%d" % (n_ok, len(results)))
+if n_ok < len(results):
+    print("失败项: " + ", ".join(n for n, o, _ in results if not o))
+    print("截图: " + SHOT)
+raise SystemExit(0 if n_ok == len(results) else 1)

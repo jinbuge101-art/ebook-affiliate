@@ -24,11 +24,16 @@ CASES = [
     ("后台运维", [os.path.join(HERE, "converters", "admin_ops.py"), "--selftest"]),
     ("后台支付", [os.path.join(HERE, "converters", "admin_payments.py"), "--selftest"]),
     ("后台安全", [os.path.join(HERE, "converters", "admin_security.py"), "--selftest"]),
+    # 单元测试单独一条：里面是真 TLS 后台、真双因素、真子进程，慢，给 15 分钟。
+    # 必须带 -t .：这样 discover 把 tests 当包导入，先跑 tests/__init__.py
+    # 把 converters/ 挂进 sys.path。少了它，clone 下来直接跑会 7 个
+    # ModuleNotFoundError（Muse01 沙箱就是这么撞的）。
+    ("单元测试", ["-m", "unittest", "discover", "-s", "tests", "-t", "."], 900),
 ]
 
 
-def run_one(name, argv):
-    if not os.path.exists(argv[0]):
+def run_one(name, argv, timeout=300):
+    if argv[0] != "-m" and not os.path.exists(argv[0]):
         return False, "文件不存在"
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
@@ -36,11 +41,11 @@ def run_one(name, argv):
     try:
         proc = subprocess.run(
             [PY, "-X", "utf8"] + argv,
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, timeout=timeout,
             cwd=HERE, env=env,
         )
     except subprocess.TimeoutExpired:
-        return False, "超时 300s"
+        return False, "超时 %ds" % timeout
     tail = [ln for ln in (proc.stdout + proc.stderr).strip().split("\n") if ln.strip()]
     return proc.returncode == 0, (tail[-1][:90] if tail else "")
 
@@ -50,8 +55,10 @@ def main():
     print("ebook-studio 全量自检")
     print("=" * 62)
     failed = []
-    for name, argv in CASES:
-        ok, msg = run_one(name, argv)
+    for case in CASES:
+        name, argv = case[0], case[1]
+        timeout = case[2] if len(case) > 2 else 300
+        ok, msg = run_one(name, argv, timeout)
         print(("  [PASS] " if ok else "  [FAIL] ") + name.ljust(16) + msg)
         if not ok:
             failed.append(name)

@@ -205,3 +205,67 @@ e2e_admin           23/23
 final_unlock        10/10
 e2e_drm_cut         16/16   ← 新增
 ```
+
+---
+
+## 十、v1.2.0 终稿（2026-12-24 冻结）
+
+**这一版是最终交付版。** 之前每一版都在滚动升级，v1.2.0 之后不再改代码，
+只按下面「验收表」出实测数字。
+
+### 1. 相比 v1.1.0 多了什么
+
+| 能力 | 文件 | 说明 |
+|---|---|---|
+| 后台强制真 TLS | `converters/admin_guard.py` | `check_transport` 拒绝「既非 TLS、又非受控回环 HTTPS 代理」的请求；Host / Origin / Referer 锁到 `ADMIN_ORIGIN`；`--gen-cert` 出自签证书（SAN 含 127.0.0.1） |
+| 预令牌 + CSRF | `converters/admin_console.py` | 未登录先发 5 分钟预令牌；**所有 POST（含 `/api/login`）必须带 `X-CSRF-Token`**，缺 → 403 |
+| 双因素 TOTP | `converters/admin_security.py` | 30 秒窗口，`consume_otp` 一个窗口只许消费一次（防重放）；`--enroll-2fa` 绑定 |
+| 资金二次确认 | `converters/admin_guard.py` | 费率 / 退款 / 打款 / 设置类改动：先 428 发一次性票据，再带票据 + 新动态码执行；票据重放 → 409 |
+| 退款废码 | `converters/order_events.py` | 退款回调后旧激活码立即失效，买家再也取不到正文（`verify/final_unlock.py` 第 13/14 项实测） |
+| 在线读书记录 | `converters/online_reader.py`、`activation_v2.py` | 激活以「书」为唯一权威，码只是一次性凭证 |
+| age 备份加密演练 | `verify/drill_age.py`（新增） | 真 age 加密 + 真挂载点异地存放 + 私钥解密回验 + 四个负例 |
+
+### 2. 自检入口收敛成一条命令
+
+```bash
+python run_tests.py
+```
+
+v1.2.0 起 `run_tests.py` 里**包含单元测试套件**（第 11 项），不用再单独跑。
+
+新增 `tests/__init__.py`：把 `converters/` 挂进 `sys.path`。
+之前 `python -m unittest discover -s tests` 在任何机器 clone 后都会
+7 个 `ModuleNotFoundError: activation_v2`（Muse01 沙箱实测撞到的），
+现在 `-s tests -t .` 直接可跑。
+
+### 3. 验收实测（Windows 本机，2026-12-24）
+
+| 套件 | 结果 |
+|---|---|
+| `python run_tests.py`（11 项） | 11/11 |
+| `python -m unittest discover -s tests -t .` | 38 通过 / 1 跳过 |
+| `python verify/e2e_admin.py`（真 TLS + 预令牌 + CSRF + TOTP + 资金票据 + 浏览器） | 31/31 |
+| `python verify/final_unlock.py`（浏览器输码解锁 + 退款废码） | 14/14 |
+| `python verify/e2e_drm_cut.py`（付费章零泄漏） | 16/16 |
+| `python verify/e2e_orders.py` | 15/15 |
+| `python verify/verify_affiliate.py` | 12/12 |
+| `python verify/verify_money.py` | 5/5 |
+| `python verify/verify_concurrency.py` | 4/4 |
+| `python verify/drill_age.py`（需装 age） | 10/10 |
+
+唯一跳过项：`test_key_initialization_and_recovery` —— 它断言私钥文件必须是
+POSIX 0600 权限，Windows 没有该语义，**在 Windows 上降级不取消**，
+Linux（Muse01 沙箱）上应真跑。
+
+### 4. 仓库地址（README 之前写的 `czg86389-hub/...` 是错的，仓不存在）
+
+- 仓库：https://github.com/jinbuge101-art/ebook-affiliate
+- Release：https://github.com/jinbuge101-art/ebook-affiliate/releases/tag/v1.2.0
+- clone：`git clone https://github.com/jinbuge101-art/ebook-affiliate.git && cd ebook-affiliate && git checkout v1.2.0`
+
+### 5. 上线前仍要你（甲方）拍板的两件事，代码不替你决定
+
+1. **公网收款没放行**：支付宝/微信商户号、实名、分账资质在你手上，
+   代码只做「配了就能收」，不替你合规。
+2. **`ADMIN_ORIGIN` 必须设成你的真实域名**，否则后台只认 `https://127.0.0.1:端口`，
+   反代过来的请求会全部 403（这是有意的，不是坏了）。

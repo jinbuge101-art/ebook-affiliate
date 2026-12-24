@@ -390,3 +390,33 @@ Release: https://github.com/jinbuge101-art/ebook-affiliate/releases/tag/v1.0.3
 - P1 CSV 对账导出（客户第一件事就是要对账）
 - P1 邮件/消息通知、打款失败重试、提现最低额/手续费
 - `admin_console.py:3950` 测试口令字面量改环境变量
+
+---
+
+## 2026-12-24 · v1.2.0 终稿冻结（本地-微信席 Hermes）
+
+### 本轮做了什么
+1. 取回 Muse01 在 Linux 沙箱合并的成品（CF 邮箱附件 zip，sha256 `f5a76a0d0e5193e09042c1b2a4efec0455c0e2e19358e8c46c663fab20f3853e`，112 文件），在本机 Windows 复跑修通。
+2. 补跑 Muse01 缺依赖清单 5 项（cryptography / markdown / playwright / age），全部给实测数字，见 README 第十节验收表。
+3. 新增 `verify/drill_age.py`：age 真加密 → 真挂载点异地存放 → 私钥解密回验 → 4 个负例（摘要不符 / 别人私钥 / 普通目录冒充异地盘 / 密文篡改）。10/10。
+4. 新增 `tests/__init__.py` + `run_tests.py` 收编单元测试条目：clone 下来 `python run_tests.py` 一条命令跑全 11 项，不再需要手动设 PYTHONPATH。
+5. 重写 `verify/e2e_admin.py`（23 项 → 31 项）：对齐 v1.2 的鉴权链——真 TLS、预令牌、CSRF、TOTP、资金确认票据，外加 Playwright 真实浏览器五项。
+
+### 今天撞的四个坑（都进避坑台账）
+| # | 症状 | 真因 | 教训 |
+|---|---|---|---|
+| 1 | `e2e_admin` 23 项只活 3 项，全线 403 | 老脚本用明文 `http://` 打后台，v1.2 `check_transport` 按设计拒绝 | **验收脚本变红先怀疑脚本没跟上产品**，别急着判「后端坏了」 |
+| 2 | 登录接口 403「请求已拒绝」，前端却能登 | `check_write` 对**所有 POST** 生效，含 `/api/login`；脚本漏发 `X-CSRF-Token` | 写验收客户端前先读 guard 的头部契约（Origin/CSRF/Content-Length 四件套） |
+| 3 | 演练目录里没有库，报 FileNotFoundError | git-bash 把 `/tmp/xxx` 传给原生 python 时**不做 Windows 路径转换**，文件落到 `C:\tmp` | 给原生程序传路径一律用带盘符的正斜杠路径，或 cd 后用相对路径 |
+| 4 | `age: malformed recipient at line 1` | `age-keygen` 把公钥打到 **stderr**；`2>pub.txt` 存进去的是 `Public key: age1...` 带前缀行 | 提取公钥用 `age-keygen -y identity.txt`；已在 `backup_drill._require_recipients` 提前给出可照抄的报错 |
+
+### 顺带修的产品问题
+- `backup_drill.seal`：age 提前退出时原来只抛 `BrokenPipeError`，运维看不懂 → 改为回读 age stderr 给明确原因；并对**已存在但内容不对**的 recipients 文件提前拦截。注意：文件不存在时**不拦**，让 age 自己报——`tests/test_b_backup.py` 有两条断言专门吃这个行为（一条要 `FileNotFoundError`，一条用假 age 跑闭环），不能抢。
+- `admin_console.py` 自检夹具里的 `test_password_123` / `wrong_password` 字面量换成不长得像凭据的名字（DEVLOG 老待办，避免对外发包被 secretscan 误报）。
+
+### 交付三通道
+- GitHub：commit 见 tag v1.2.0（提交后 sha 已写进 G 盘 README 与回信），tag `v1.2.0`，Release 附 zip
+- 谷歌云盘：`Muse 01/参考/20261224_ebook-affiliate_v1.2.0/`（zip + sha256 + README-给Muse01.md）
+- CF 邮箱：thread `ebook-upgrade-20261223` 回信，附缺依赖补跑结果
+
+**结论：v1.2.0 = 终稿，不再滚动升级。**

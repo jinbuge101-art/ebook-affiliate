@@ -147,10 +147,35 @@ def _is_mount(path):
         return os.path.ismount(str(path))
 
 
+def _require_recipients(path):
+    """age 的接收方文件内容写错时，age 会立刻退出，Python 侧只看到管道断裂抛
+    BrokenPipeError，运维根本不知道是文件内容不对——最常见的错法是直接把
+    age-keygen 的 stderr 存成 recipients 文件（里面是 "Public key: age1..."
+    这种带前缀的行，age 认不了）。
+
+    只在「文件读得到」时判内容。**文件不存在要放过去**，让 age 自己报
+    ——seal 的调用方里有测试专门用假 age 二进制跑闭环（不读该文件），
+    也有测试断言 age 缺失时抛 FileNotFoundError，抢在这里改异常类型是倒退。
+    """
+    try:
+        text = Path(path).read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return
+    lines = [ln.strip() for ln in text.splitlines()
+             if ln.strip() and not ln.strip().startswith("#")]
+    ok = lambda ln: (ln.startswith(("age1", "ssh-rsa ", "ssh-ed25519 ", "<", "->"))
+                     or ln.startswith("-----"))
+    if not lines or not all(ok(ln) for ln in lines):
+        raise ValueError("接收方文件不是 age 公钥。正确生成法："
+                         "age-keygen -o identity.txt; "
+                         "age-keygen -y identity.txt > recipients.txt")
+
+
 def seal(root, trusted_sha, recipients, remote):
     """age CLI 接口。密文挂载点回读比对后才返回可供独立登记的摘要。"""
     if not _is_mount(remote):
         raise ValueError("异地挂载点不存在")
+    _require_recipients(recipients)
     manifest = verify(root, trusted_sha)
     if manifest["key_version"] == "unregistered":
         raise ValueError("请先登记密钥版本")
@@ -162,9 +187,15 @@ def seal(root, trusted_sha, recipients, remote):
             for name in ["manifest.json", "receipt.json"] + [i["backup"] for i in manifest["files"]]:
                 archive.write(root / name, name)
         with subprocess.Popen(["age", "-R", str(recipients), "-o", str(encrypted)],
-                              stdin=subprocess.PIPE) as proc:
-            with staged.open("rb") as src, proc.stdin:
-                shutil.copyfileobj(src, proc.stdin)
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                with staged.open("rb") as src, proc.stdin:
+                    shutil.copyfileobj(src, proc.stdin)
+            except BrokenPipeError:
+                # age 收到数据前就退了；真实原因在它的 stderr 里，别拿管道异常交差
+                why = (proc.stderr.read().decode("utf-8", "replace") if proc.stderr else "")[:200]
+                proc.wait()
+                raise ValueError("age 加密失败：%s" % (why or "接收方文件或 age 二进制有问题")) from None
         if proc.returncode:
             raise ValueError("age 加密失败")
         sha = digest(encrypted)
