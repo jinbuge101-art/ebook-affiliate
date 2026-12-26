@@ -57,6 +57,9 @@ export EBOOK_ACT_SECRET="$(openssl rand -hex 32)"
 export EBOOK_PAY_SECRET="$(openssl rand -hex 32)"
 export EBOOK_ORDER_TOKEN="$(openssl rand -hex 32)"
 export ADMIN_PASSWORD="<强口令，别用默认>"
+# ↓↓ 手工直跑（走反代）时必须这两行，缺了后台请求全线 403 ↓↓
+export ADMIN_ORIGIN="https://admin.example.com"   # 后台只认这个 Host；不填=默认只接受 127.0.0.1:8931
+export EBOOK_TRUSTED_PROXIES="127.0.0.1"          # 只有列出的来源 IP 发来的 X-Forwarded-Proto 才被信任（判定 https 用）
 
 python converters/admin_console.py \
   --aff-db    /data/ebook/aff.db \
@@ -90,6 +93,8 @@ admin.example.com {
 ```
 
 Caddy 自动申请并续期证书。**不要**把 `8931` 在防火墙放开。
+`X-Forwarded-Proto` 由 Caddy 默认注入（nginx 节已显式 `proxy_set_header`），配合上面
+`EBOOK_TRUSTED_PROXIES=127.0.0.1` 才能被后台采信为 https。
 
 ### 3. nginx 版本（如果已有 nginx）
 
